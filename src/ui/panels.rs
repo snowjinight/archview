@@ -2762,20 +2762,10 @@ impl App {
         }
         let mut act = Act::default();
 
-        // 顶部：进度条（仅视频模式——图片无进度概念，但位置照常占位留空，
-        // 控制栏高度与视频模式一致，按钮组/媒体区零位移；未播放仍画空轨道，
-        // 允许点击预设位置）
-        if !self.playing_is_image() {
-            self.seek_bar(ui);
-        } else {
-            // 图片模式：同尺寸隐形占位（不可见、不响应交互），进度条位置空着
-            let rect = egui::Rect::from_min_size(
-                ui.max_rect().min,
-                egui::vec2(ui.available_width(), 18.0),
-            );
-            ui.allocate_rect(rect, egui::Sense::hover());
-        }
-
+        // seekbar 已拆为独立底部面板（mod.rs，仅视频播放中 show）：图片模式
+        // 下整个 seekbar 面板不显示，controls 面板内只剩按钮行，不再需要旧
+        // 单面板方案的 18px 隐形占位；面板高度恒定 6+34+6=46。
+        //
         // 下部：按钮行——播放/暂停按钮在整行内水平居中（按钮中心=窗口中
         // 线），音量组右对齐到行右缘。居中用 egui_alignments 的 Aligner +
         // Bounds::max_rect()：以整行（max_rect）为参照居中，忽略行内已被
@@ -2789,7 +2779,7 @@ impl App {
         // ⚠ 行带用 allocate_ui_with_layout 固定 34px 高，而非 ui.horizontal：
         // 自动高度面板的"当帧可用高度"来自上一帧面板高度，若行高放任自流，
         // 会与 Aligner 的记忆尺寸形成收缩反馈（实测图片模式面板被压矮
-        // 8px、按钮溢出绘制）。行高固定后面板高度恒定（18+34）。
+        // 8px、按钮溢出绘制）。
         // 子项一律显式 34px 等高；行带交叉轴 Min/Center 对 rect 无影响
         // （子项撑满行高），但子 ui 若自行指定交叉轴会传导给 Button 的
         // 文本对齐（见音量组 ⚠ 注释）。
@@ -2810,9 +2800,10 @@ impl App {
                     };
                 let vol_w = 150.0;
 
-                // 右侧音量组先画（仅视频模式）：right_to_left 从行右缘向左排，
-                // 光标停在组左缘；Aligner 的 MaxRect 参照只看 max_rect 不看已占
-                // 空间，故不影响按钮组居中。播放器未就绪时只写配置。
+                // 右侧音量组先画（常态显示，任意模式含未打开）：right_to_left
+                // 从行右缘向左排，光标停在组左缘；Aligner 的 MaxRect 参照只看
+                // max_rect 不看已占空间，故不影响按钮组居中。音量/静音有
+                // 预设语义（真相在 cfg，播放器创建时统一应用），不按模式隐藏。
                 // ⚠ 交叉轴必须 Center：egui 0.36 Button 内部文本对齐默认继承
                 // 所在 ui 的 layout 交叉轴（atom_layout.rs align2 回退）——用
                 // Min 会让 ♪ 在 34px 按钮内贴顶（字形上移 ~6px）。膨胀反馈
@@ -2821,90 +2812,99 @@ impl App {
                 // emoji → 豆腐块）。静音真相在 cfg.player.muted：未播放/未开
                 // 文件也可预设，播放器在场才下发、创建时统一应用；静音时 ♪ 叠
                 // 删除线，拖动滑条即解除
-                if !self.playing_is_image() {
-                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut vol = self.cfg.player.volume;
-                        // 右到左布局先加在最右：音量数字只读 label 占位（不可
-                        // 输入，文本在滑条更新后画到该槽，即滑条右侧）
-                        // 高度 34 与行带等高（数字画在槽的 left_center，天然居中）
-                        let (num_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(26.0, 34.0), egui::Sense::hover());
-                        // 高度固定 34：不用 available_height()——它取自上一帧面板
-                        // 高度，自动高度面板下会反馈放大（同上 ⚠）；轨道在 34px
-                        // 槽内垂直居中，观感与按钮一致
-                        let resp = ui.add_sized(
-                            [vol_w - 40.0 - 26.0, 34.0],
-                            egui::Slider::new(&mut vol, 0..=100).show_value(false),
-                        );
-                        if resp.changed() {
-                            self.cfg.player.volume = vol;
-                            if let Some(p) = &self.player {
-                                p.set_volume(vol); // 内部会顺带解除静音
-                            }
-                            // 拖动即解除静音：cfg 真相同步清（set_volume 已对
-                            // mpv 下发 mute=no，此处只管 cfg 与 UI 图标一致）
-                            self.cfg.player.muted = false;
+                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut vol = self.cfg.player.volume;
+                    // 右到左布局先加在最右：音量数字只读 label 占位（不可
+                    // 输入，文本在滑条更新后画到该槽，即滑条右侧）
+                    // 高度 34 与行带等高（数字画在槽的 left_center，天然居中）
+                    let (num_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 34.0), egui::Sense::hover());
+                    // 高度固定 34：不用 available_height()——它取自上一帧面板
+                    // 高度，自动高度面板下会反馈放大（同上 ⚠）；轨道在 34px
+                    // 槽内垂直居中，观感与按钮一致
+                    let resp = ui.add_sized(
+                        [vol_w - 40.0 - 26.0, 34.0],
+                        egui::Slider::new(&mut vol, 0..=100).show_value(false),
+                    );
+                    if resp.changed() {
+                        self.cfg.player.volume = vol;
+                        if let Some(p) = &self.player {
+                            p.set_volume(vol); // 内部会顺带解除静音
                         }
-                        // 数字 label：只读展示（本帧最新值，无输入框交互）
-                        ui.painter().text(
-                            num_rect.left_center(),
-                            egui::Align2::LEFT_CENTER,
-                            vol.to_string(),
-                            egui::FontId::proportional(12.5),
-                            egui::Color32::GRAY,
-                        );
-                        // ♪ 独立 toggle 按钮（滑条左侧）：点击翻转静音，
-                        // 未播放也可用（只改 cfg，播放器创建时生效）。
-                        // fill 全透明：不显示按钮底色方框，只留字形
-                        let muted = self.cfg.player.muted;
-                        let mut icon = egui::RichText::new("♪").size(18.0);
-                        if muted {
-                            icon = icon.strikethrough();
+                        // 拖动即解除静音：cfg 真相同步清（set_volume 已对
+                        // mpv 下发 mute=no，此处只管 cfg 与 UI 图标一致）
+                        self.cfg.player.muted = false;
+                    }
+                    // 数字 label：只读展示（本帧最新值，无输入框交互）
+                    ui.painter().text(
+                        num_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        vol.to_string(),
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::GRAY,
+                    );
+                    // ♪ 独立 toggle 按钮（滑条左侧）：点击翻转静音，
+                    // 未播放也可用（只改 cfg，播放器创建时生效）。
+                    // fill 全透明：不显示按钮底色方框，只留字形
+                    let muted = self.cfg.player.muted;
+                    let mut icon = egui::RichText::new("♪").size(18.0);
+                    if muted {
+                        icon = icon.strikethrough();
+                    }
+                    let tip = if muted {
+                        "已静音：点击恢复声音（M）"
+                    } else {
+                        "静音（M）"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(icon)
+                                .fill(egui::Color32::TRANSPARENT)
+                                .min_size(egui::vec2(36.0, 34.0)),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.cfg.player.muted = !self.cfg.player.muted;
+                        if let Some(p) = &self.player {
+                            p.set_muted(self.cfg.player.muted);
                         }
-                        let tip = if muted {
-                            "已静音：点击恢复声音（M）"
-                        } else {
-                            "静音（M）"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(icon)
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .min_size(egui::vec2(36.0, 34.0)),
-                            )
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            self.cfg.player.muted = !self.cfg.player.muted;
-                            if let Some(p) = &self.player {
-                                p.set_muted(self.cfg.player.muted);
-                            }
-                        }
-                    });
-                }
+                    }
+                });
 
                 // 按钮组：整行居中（默认 AllocateType::Content 只占实测组宽，不撑
                 // 行宽；首帧测量帧被 request_discard 丢弃，不可见）。
-                // 槽序 [重播/隐形][<][播放][>][模式/隐形] 五槽等宽 48：播放键两侧各两
-                // 槽，恰为组的几何中心——Aligner 居组＝播放键中心落在窗口中线。
-                // 播放中首槽是重播键，未播放时隐形配重（无笔画、无交互），右端
-                // 模式键同尺寸配重，组宽恒定，切图↔视频零位移。
+                // 槽序 [重播/隐形][<][播放][>][播放模式] 五槽等宽 48：播放键两侧各
+                // 两槽，恰为组的几何中心——Aligner 居组＝播放键中心落在窗口中线。
+                // 首槽在播放中/对比模式是重播键（对比=退出对比），未播放时隐形
+                // 配重（无笔画、无交互）；
+                // 末槽播放模式键恒实显（视频/图片/对比一致），组宽恒定，
+                // 切模式零位移。中间键按当前模式分流：视频=播放/暂停、
+                // 图片=自动翻页开关、对比=整组自动翻页开关、未打开=开始播放。
+                // 视频↔图片/对比的唯一区别：视频播放中额外显示 seekbar
+                // （音量组常态显示，任意模式一致）
                 egui_alignments::Aligner::center()
                     .bounds(egui_alignments::Bounds::max_rect())
                     .show_horizontal(row, |ui| {
                         // 首槽（原隐形配重）：重播当前项——销毁播放器/丢图片
                         // 缓存后按当前配置重新装载（与配置重载的重播链路同一
-                        // 代码 replay_current，见 reload_config）。未播放时保持
-                        // 隐形槽：两种形态都是 48×34，组宽恒定，切图↔视频零位移
-                        if self.playing.is_some() {
-                            if icon_btn(
-                                ui,
-                                "↺",
-                                "重播当前项：销毁播放器并按当前配置重新装载（图片重新解码，视频重建播放器）",
-                                false,
-                            )
-                            .clicked()
-                            {
+                        // 代码 replay_current，见 reload_config）。对比模式重
+                        // 播 = 按当前配置重载全部栏位（compare_replay，留在
+                        // 对比模式）。未播放时保持隐形槽：两种形态都是 48×34，
+                        // 组宽恒定，切模式零位移
+                        if self.playing.is_some() || self.compare.is_some() {
+                            let (txt, tip) = if self.compare.is_some() {
+                                (
+                                    "↺",
+                                    "重载全部栏位：清缓存后按当前配置重新解码（保留对比会话）",
+                                )
+                            } else {
+                                (
+                                    "↺",
+                                    "重播当前项：销毁播放器并按当前配置重新装载（图片重新解码，视频重建播放器）",
+                                )
+                            };
+                            if icon_btn(ui, txt, tip, false).clicked() {
                                 act.replay = true;
                             }
                         } else {
@@ -2955,37 +2955,33 @@ impl App {
                         if icon_btn(ui, ">", "下一个", false).clicked() {
                             act.step = 1;
                         }
-                        // 播放模式（仅视频，图片不显示——图片用各自的自动翻页开关）：
-                        // 定格（默认，播完停末帧）→ 列表（自动下一个）→ 循环；
-                        // 三态同色不高亮（↻ 与重播键 ↺ 形近，图标带上标 1 =
-                        // "单文件"循环区分，颜色与其它按钮统一）。未播放时也
-                        // 显示，允许预设模式
-                        if !self.playing_is_image() {
-                            let (icon, tip) = match self.play_mode {
-                                PlayMode::Hold => {
-                                    // ▶I：播完即停（剪辑"播到出点"隐喻）。
-                                    // 竖线选形两轮实测（doc/架构落地开发/07_UI控制栏布局专项.md §7.6 第三轮）：
-                                    // ❚ 一族上飘 1.5px；▮ 同心但宽 12 显胖；
-                                    // I 宽 3、顶缘与 ▶ 齐平（Δcy -0.5）定稿
-                                    ("▶I", "单文件播放：播完停在末帧（不循环、不自动下一个）｜点击切为列表播放（L）")
-                                }
-                                PlayMode::List => {
-                                    ("≡", "列表播放中：播完自动下一个｜点击切为循环（L）")
-                                }
-                                PlayMode::Loop => {
-                                    // ↻¹：单文件循环（上标 1 表"单文件"，与重播
-                                    // 键 ↺ 区分；¹ U+00B9 雅黑有字形）。原蓝色
-                                    // 高亮弃用：按钮组统一无 ACCENT 色
-                                    ("↻¹", "循环播放中：单视频无限重播｜点击切为单文件播放（L）")
-                                }
-                            };
-                            if icon_btn(ui, icon, tip, false).clicked() {
-                                act.loop_toggle = true;
+                        // 播放模式键恒显示（视频/图片/对比/未打开一致——五槽
+                        // 恒实显，组宽恒定零位移）：定格（默认，播完停末帧）→
+                        // 列表（自动下一个）→ 循环。三态同色不高亮（↻ 与重播
+                        // 键 ↺ 形近，图标带上标 1 = "单文件"循环区分，颜色与
+                        // 其它按钮统一）。点击循环 play_mode 记忆态，与 L 键
+                        // 同口径（L 键同样不按模式门控）；图片/对比模式无即时
+                        // 效果，仅为下一个视频预置模式
+                        let (icon, tip) = match self.play_mode {
+                            PlayMode::Hold => {
+                                // ▶I：播完即停（剪辑"播到出点"隐喻）。
+                                // 竖线选形两轮实测（doc/架构落地开发/07_UI控制栏布局专项.md §7.6 第三轮）：
+                                // ❚ 一族上飘 1.5px；▮ 同心但宽 12 显胖；
+                                // I 宽 3、顶缘与 ▶ 齐平（Δcy -0.5）定稿
+                                ("▶I", "单文件播放：播完停在末帧（不循环、不自动下一个）｜点击切为列表播放（L）")
                             }
-                        } else {
-                            // 图片模式占同尺寸隐形槽（组末第五槽）：按钮组宽度
-                            // 与视频模式一致，切图↔视频零位移
-                            ui.allocate_exact_size(egui::vec2(48.0, 34.0), egui::Sense::hover());
+                            PlayMode::List => {
+                                ("≡", "列表播放中：播完自动下一个｜点击切为循环（L）")
+                            }
+                            PlayMode::Loop => {
+                                // ↻¹：单文件循环（上标 1 表"单文件"，与重播
+                                // 键 ↺ 区分；¹ U+00B9 雅黑有字形）。原蓝色
+                                // 高亮弃用：按钮组统一无 ACCENT 色
+                                ("↻¹", "循环播放中：单视频无限重播｜点击切为单文件播放（L）")
+                            }
+                        };
+                        if icon_btn(ui, icon, tip, false).clicked() {
+                            act.loop_toggle = true;
                         }
                     });
             },
@@ -2998,9 +2994,14 @@ impl App {
         // 按钮与空格严格同义 = 完全不响应（toggle_pause 会翻转缓存
         // 暂停态，导致 ▶/|| 图标假切换）
         if act.replay {
-            // 重播 = 销毁播放器/丢图片缓存后重放当前项；对比模式下 play()
-            // 统一清场退出对比回落单图（与配置重载的重播语义一致）
-            self.replay_current();
+            // 视频/图片：重播 = 销毁播放器/丢图片缓存后重放当前项；对比模式：
+            // 按当前配置重载全部栏位并留在对比模式（同一"重播 = 重新装载
+            // 当前内容"语义）
+            if self.compare.is_some() {
+                self.compare_replay();
+            } else {
+                self.replay_current();
+            }
         }
         if act.step != 0 {
             if self.compare.is_some() {
@@ -3032,7 +3033,8 @@ impl App {
         }
     }
 
-    /// 控制栏顶部的进度条（无播放器时只画空轨道）。
+    /// 底部进度条面板内容（独立于 controls 面板，仅视频播放中 show；
+    /// 播放器已销毁的边界态只画空轨道）。内部内容相对 18px 带上下居中。
     /// 点击直接跳转；拖动实时预览、松手才 seek（避免拖动中频繁 seek 卡顿）
     pub(super) fn seek_bar(&mut self, ui: &mut egui::Ui) {
         let (dur, pos) = match &self.player {
@@ -3043,9 +3045,14 @@ impl App {
 
         let bar_rect =
             egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 18.0));
-        let resp = ui
-            .allocate_rect(bar_rect, egui::Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        // dur==0（重播重建窗口 / demux 未就绪）无 seek 可言：只 hover 不响应，
+        // 也不给手型光标误导可点
+        let resp = if dur > 0.0 {
+            ui.allocate_rect(bar_rect, egui::Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            ui.allocate_rect(bar_rect, egui::Sense::hover())
+        };
         let painter = ui.painter_at(bar_rect);
         let y = bar_rect.center().y;
         // 两侧时间标签各预留固定宽度，轨道占中间全部剩余宽度

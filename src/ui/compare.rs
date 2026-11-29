@@ -1147,6 +1147,30 @@ impl App {
             self.play(i);
         }
     }
+
+    /// 对比模式重播（控制栏 ↺）：按当前配置重载全部栏位并**留在对比模式**
+    /// ——与视频（销毁播放器重建）、单图（丢缓存重解码）同一"重播 = 重新
+    /// 装载当前内容"语义。图片栏 img.invalidate（重载后 compare_tick 自愈
+    /// 补发解码请求），raw 栏清帧/失败缓存（compare_request_raw_frames 幂等
+    /// 守卫失效后每帧补发重解）；会话状态（缩放/游标/主栏/滑动域）不动。
+    /// RawErr/Unsupported 栏是建栏时的一次性判定，重载不重估
+    pub(super) fn compare_replay(&mut self) {
+        let Some(s) = &self.compare else { return };
+        for p in &s.panes {
+            if matches!(p.kind, PaneKind::Image) {
+                // imgview::invalidate 本就是 config 热重载重放入口：清显示
+                // 缓存 + 摘在途（迟到产物按代次丢弃），下次 request 全新解码
+                self.img.invalidate(p.key);
+            }
+        }
+        let raw_keys: Vec<ImgKey> = s
+            .panes
+            .iter()
+            .filter(|p| matches!(p.kind, PaneKind::Raw(_)))
+            .map(|p| p.key)
+            .collect();
+        self.rawdec.invalidate(&raw_keys);
+    }
 }
 
 // ---------------------------------------------------------------------------

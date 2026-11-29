@@ -1014,6 +1014,20 @@ impl RawFrameService {
         self.probes.retain(|k, _| keys.contains(k));
         self.resolved.retain(|k, _| keys.contains(k));
     }
+
+    /// 重载指定 key：清帧缓存/确定性失败/在途占位（对比模式重播 ↺ 用）。
+    /// 与 retain 的窗口剔除同款取消纪律——在途读段不取消，迟到回执按占位
+    /// 校验丢弃（设计 §19 D6）；清掉的 key 下一次 request 守卫必失效，
+    /// compare_request_raw_frames 每帧幂等补发即按当前配置重解码。
+    /// resolved（排列解析事实缓存）与解码配置无关，保留
+    pub(crate) fn invalidate(&mut self, keys: &[ImgKey]) {
+        for k in keys {
+            self.frames.remove(k);
+            self.errs.remove(k);
+            self.pending.retain(|(key, _, _), _| key != k);
+        }
+        self.ctx.request_repaint();
+    }
 }
 
 struct HistDone {

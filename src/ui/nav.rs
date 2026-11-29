@@ -925,6 +925,14 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// 视频播放中：seekbar / 音量组的统一显隐判据。未打开（playing None）、
+    /// 图片模式、对比模式（enter_compare_with 置 playing None）均 false——
+    /// 不要用 !playing_is_image() 判"非图片"：它对未打开/对比态恒 true，
+    /// 会误放行（历史坑：对比模式曾因此误显示音量组和视频模式键）
+    pub(super) fn is_video_playing(&self) -> bool {
+        self.playing.is_some() && !self.playing_is_image()
+    }
+
     /// 播放列表中的上一个/下一个媒体（offset = -1/+1）。
     /// 只在当前条目同类型内导航（视频↔视频，图片↔图片），避免视频播着切到图片。
     /// 未播放时：按当前标签页类型从第一项（下一个）/最后一项（上一个）开始。

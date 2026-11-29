@@ -1099,16 +1099,33 @@ impl eframe::App for App {
         }
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         probe!("top");
-        // controls 面板 frame：底内边距在默认(2)上 +10，行底到窗口底恒为
-        // 12px（bottom 面板锚定窗口底缘，行带是面板末元素，此间距不随内容
-        // 高度变化；原行尾 add_space 会实推 7px 且位置随行内分配漂移）；
+        // controls 面板 frame：上下内边距对称 6px（默认(2)上各 +4），按钮行在
+        // 控制条内上下居中（bottom 面板锚定窗口底缘，间距不随内容高度变化；
+        // 原行尾 add_space 会实推 7px 且位置随行内分配漂移）；
         // ♪ 的垂直居中由音量组 layout 交叉轴 Center 保证（见 panels.rs 注释）。
         let mut frame = egui::Frame::side_top_panel(ui.style());
-        frame.inner_margin.bottom += 10;
+        frame.inner_margin.top += 4;
+        frame.inner_margin.bottom += 4;
         egui::Panel::bottom("controls")
             .frame(frame)
             .show(ui, |ui| self.controls(ui));
         probe!("controls");
+        // seekbar 独立底面板：后 show 的底面板从剩余矩形底缘再切条，天然堆叠
+        // 在 controls 上方；显隐只改变 CentralPanel（媒体区）下边界，按钮区
+        // 高度与位置恒定——图片模式整体不 show，不再需要隐形占位。
+        // 仅视频播放中显示（is_video_playing）：未打开 / 图片模式 / 多图对比
+        // 模式均隐藏。
+        // frame 底 margin 2 + controls 顶 margin 6 = 8px 间距；面板高度由
+        // 18px 定长内容决定，无自动高度反馈环。
+        if self.is_video_playing() {
+            let mut sb_frame = egui::Frame::side_top_panel(ui.style());
+            sb_frame.inner_margin.top = 0;
+            sb_frame.inner_margin.bottom = 2;
+            egui::Panel::bottom("seekbar")
+                .frame(sb_frame)
+                .show(ui, |ui| self.seek_bar(ui));
+        }
+        probe!("seekbar");
         // 文件列表放左侧（视频区在右）；悬停行显示完整包内路径气泡
         //（路径/文件名分色）。render API 单平面后气泡不再被 mpv 原生
         // 子窗口遮挡，hover 已恢复（wid 时代曾因此禁用）
