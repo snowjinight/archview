@@ -7,6 +7,7 @@
 //! - [`open`]     打开链路（对话框/拖放/后台打开线程/视图重建）
 //! - [`extract`]  播放与后台解压链路（流式快路径、solid 滑窗会话、缓存命中）
 //! - [`compare`]  多图对比视图（会话状态机 + 入口/键位编排，§16）
+//! - [`dialog`]   模态对话框统一抽象（窗口骨架 + Enter/Esc 按键层 + 全局键让位门控）
 //! - [`dialogs`]  弹窗（密码输入、下一个压缩包选择）
 //! - [`nav`]      快捷键与媒体导航（全屏、上一个/下一个、自动翻页）
 //! - [`panels`]   UI 面板（顶栏/文件列表/媒体区/控制栏）与进度条绘制
@@ -40,6 +41,7 @@ use std::sync::Arc;
 
 mod compare;
 mod config_editor;
+mod dialog;
 mod dialogs;
 mod extract;
 mod nav;

@@ -1,7 +1,10 @@
 //! 弹窗：运行日志（F12，logsink 环形缓冲展示）、压缩包密码输入
-//!（加密头/内容加密两阶段）与「下一个压缩包」选择
-//!（本包末项后翻 / N 键主动触发共用）。
+//!（加密头/内容加密两阶段）、「下一个压缩包」选择（本包末项后翻 /
+//! N 键主动触发共用）、编码确认/进度、删除确认与评级同步进度。
+//! 确认/输入/选择类对话框统一走 dialog.rs 的 ModalDialog 抽象
+//!（Enter=确认 / Esc=取消）；运行日志窗是停靠面板，不走该抽象。
 
+use super::dialog::{DialogOutcome, ModalDialog};
 use super::*;
 use crate::encode::cli;
 
@@ -128,24 +131,21 @@ impl App {
         self.log_open = open;
     }
 
-    /// 密码输入弹窗（加密头=打开阶段 / 加密条目=播放阶段）。窗口视口居中
+    /// 密码输入弹窗（加密头=打开阶段 / 加密条目=播放阶段）。窗口视口居中。
+    /// Enter=提交 / Esc=取消（dialog.rs 统一按键层）
     pub(super) fn password_dialog(&mut self, ctx: &egui::Context) {
         let Some(p) = self.pw_prompt.as_mut() else {
             return;
         };
-        // anchor 视口居中：egui 逻辑坐标下 125%/150% 缩放均保持居中
-        let mut submitted = false;
-        let mut cancelled = false;
         let title = match &p.kind {
             PwKind::Open(_) => "压缩包已加密",
             PwKind::Play(_) => "文件已加密",
         };
-        egui::Window::new(title)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
+        let outcome = ModalDialog::new(title)
+            .min_width(300.0)
+            .confirm("确定")
+            .cancel("取消")
             .show(ctx, |ui| {
-                ui.set_min_width(300.0);
                 if p.wrong {
                     ui.colored_label(egui::Color32::RED, "密码错误，请重试");
                 } else {
@@ -154,36 +154,19 @@ impl App {
                         PwKind::Play(_) => "此文件已加密，需要密码才能播放",
                     });
                 }
-                let resp = ui.add(
+                ui.add(
                     egui::TextEdit::singleline(&mut p.input)
                         .password(true)
                         .hint_text("密码"),
                 );
-                // 回车提交
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submitted = true;
-                }
-                ui.add_space(4.0);
-                // 按钮行右对齐（主按钮在最右）。先包一层 horizontal 限定单行高度，
-                // 否则 right_to_left 会占满剩余区域并把按钮垂直居中"悬浮"在框中部
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("确定").clicked() {
-                            submitted = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
             });
-        if submitted {
+        if outcome.confirm {
             let prompt = self.pw_prompt.take().unwrap();
             match prompt.kind {
                 PwKind::Open(path) => self.open_path_pw(path, Some(&prompt.input)),
                 PwKind::Play(idx) => self.replay_with_password(idx, prompt.input),
             }
-        } else if cancelled {
+        } else if outcome.cancel {
             self.pw_prompt = None;
         }
     }
@@ -203,14 +186,11 @@ impl App {
         let Some(prompt) = self.next_archive_prompt.as_mut() else {
             return;
         };
-        let mut open = false;
-        let mut cancelled = false;
-        egui::Window::new("打开下一个压缩包？")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
+        let outcome = ModalDialog::new("打开下一个压缩包？")
+            .min_width(320.0)
+            .confirm("打开")
+            .cancel("取消")
             .show(ctx, |ui| {
-                ui.set_min_width(320.0);
                 // 三态区分：未看过=琥珀（暖色=待看新内容，与选中蓝互补不冲突）/
                 // 已看过=弱灰（看过即淡出）/ 当前=正常色加粗（不着色——选中行
                 // 本身是蓝色高亮底，再用蓝色标“当前”会与选中态混淆）
@@ -263,26 +243,13 @@ impl App {
                     ui.label(egui::RichText::new("已看过").small().weak());
                     ui.label(egui::RichText::new("未看过").small().color(unseen_c));
                 });
-                ui.add_space(4.0);
-                // 按钮行右对齐（主按钮在最右）。先包一层 horizontal 限定单行高度，
-                // 否则 right_to_left 会占满剩余区域并把按钮垂直居中"悬浮"在框中部
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("打开").clicked() {
-                            open = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
             });
-        if open {
+        if outcome.confirm {
             let prompt = self.next_archive_prompt.take().unwrap();
             let path = prompt.archives[prompt.sel].clone();
             // 复用完整打开链路：pw_memory 密码记忆 / clean_on_switch 缓存清理 / 加密头弹密码框
             self.open_path(path);
-        } else if cancelled {
+        } else if outcome.cancel {
             self.next_archive_prompt = None;
         }
     }
@@ -427,46 +394,42 @@ impl App {
             let out_disp = job.out.display().to_string();
             let secs = job.started.elapsed().as_secs_f64();
             let mut cancelled = false;
-            egui::Window::new("编码中…")
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
-                    ui.label(format!("输出：{out_disp}"));
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::ProgressBar::new((progress / 100.0).clamp(0.0, 1.0))
-                            .show_percentage(),
-                    );
-                    ui.weak(format!("已运行 {secs:.0} s · 编码器独立于播放，可继续浏览"));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("取消编码").clicked() {
-                                cancelled = true;
-                            }
-                        });
+            // 进度窗：纯展示（无确认/取消键位层，Esc 不响应防误触取消长任务），
+            // 「取消编码」为显式按钮
+            ModalDialog::new("编码中…").min_width(360.0).show(ctx, |ui| {
+                ui.label(format!("输出：{out_disp}"));
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new((progress / 100.0).clamp(0.0, 1.0)).show_percentage(),
+                );
+                ui.weak(format!("已运行 {secs:.0} s · 编码器独立于播放，可继续浏览"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消编码").clicked() {
+                            cancelled = true;
+                        }
                     });
                 });
+            });
             if cancelled {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             return;
         }
         // ---- 形态二：确认窗 ----
-        let mut start = false;
-        let mut cancelled = false;
         let mut swap = false;
+        let mut outcome: Option<DialogOutcome> = None;
         if let Some(d) = self.encode_dialog.as_mut() {
             let out_trim = d.out.trim().to_string();
             let out_exists = !out_trim.is_empty() && std::path::Path::new(&out_trim).exists();
-            egui::Window::new("编码为视频")
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
+            let outcome_inner = ModalDialog::new("编码为视频")
+                .min_width(400.0)
+                .confirm("开始编码")
+                // 输出路径为空 / 已存在时主按钮置灰，Enter 同样不触发
+                .confirm_enabled(!out_exists && !out_trim.is_empty())
+                .cancel("取消")
                 .show(ctx, |ui| {
-                    ui.set_min_width(400.0);
                     // 真实帧数 = Σ 文件大小/帧字节（resolve_encode_format 已保证
                     // 全体成员对 fmt 帧整除，整除无余数；切换二选一后 entries
                     // 变了但 fmt 不变，同族同分辨率下公式仍精确）
@@ -556,32 +519,18 @@ impl App {
                         };
                         ui.colored_label(warn_c, format!("警告：{w}"));
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !out_exists && !out_trim.is_empty(),
-                                    egui::Button::new("开始编码"),
-                                )
-                                .clicked()
-                            {
-                                start = true;
-                            }
-                            if ui.button("取消").clicked() {
-                                cancelled = true;
-                            }
-                        });
-                    });
                 });
+            outcome = Some(outcome_inner);
         }
         if swap {
             self.encode_dialog_swap();
         }
-        if start {
-            self.start_encode();
-        } else if cancelled {
-            self.encode_dialog = None;
+        if let Some(o) = outcome {
+            if o.confirm {
+                self.start_encode();
+            } else if o.cancel {
+                self.encode_dialog = None;
+            }
         }
     }
 
@@ -855,8 +804,8 @@ impl App {
         }
     }
 
-    /// 评级同步进度窗（居中 ProgressBar，无取消按钮——退出保存不可中断，
-    /// 手动同步项数小无需取消）
+    /// 评级同步进度窗（居中 ProgressBar，无按钮——退出保存不可中断，
+    /// 手动同步项数小无需取消；Esc 不响应，走 ModalDialog 窗口骨架）
     pub(super) fn rating_sync_window(&mut self, ctx: &egui::Context) {
         let Some(job) = self.rating_sync.as_ref() else {
             return;
@@ -864,23 +813,18 @@ impl App {
         let (done, total, skipped, failed) =
             (job.done, job.total, job.skipped, job.failed.len());
         let exiting = job.exiting;
-        egui::Window::new(if exiting { "退出自动保存中…" } else { "同步评级到文件" })
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.add(
-                    egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                        .show_percentage(),
-                );
-                ui.weak(format!(
-                    "{done}/{total} · 跳过 {skipped}（文件已不存在）· 失败 {failed}"
-                ));
-                if !exiting {
-                    ui.weak("写盘在后台进行，可继续浏览");
-                }
-            });
+        let title = if exiting { "退出自动保存中…" } else { "同步评级到文件" };
+        ModalDialog::new(title).min_width(360.0).show(ctx, |ui| {
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total.max(1) as f32).show_percentage(),
+            );
+            ui.weak(format!(
+                "{done}/{total} · 跳过 {skipped}（文件已不存在）· 失败 {failed}"
+            ));
+            if !exiting {
+                ui.weak("写盘在后台进行，可继续浏览");
+            }
+        });
     }
 
     // ---- 选中集删除（仅目录模式，PLAN_image_meta.md §5F；右键菜单 /
@@ -904,8 +848,9 @@ impl App {
         self.delete_confirm = Some(DeleteConfirm { targets });
     }
 
-    /// 「删除选中」确认窗：列出数量/体积，按钮右对齐
-    ///（主操作「删除」最右、「取消」居左，见用户 UI 偏好）
+    /// 「删除选中」确认窗：列出数量/体积；Enter=删除 / Esc=取消
+    ///（dialog.rs 统一按键层）。按钮右对齐（主操作「删除」最右、
+    /// 「取消」居左，见用户 UI 偏好）
     pub(super) fn delete_confirm_window(&mut self, ctx: &egui::Context) {
         let Some(d) = self.delete_confirm.as_ref() else {
             return;
@@ -915,14 +860,11 @@ impl App {
             let total: u64 = d.targets.iter().map(|&i| a.entries[i].size).sum();
             (d.targets.len(), total)
         };
-        let mut confirmed = false;
-        let mut cancelled = false;
-        egui::Window::new("删除选中")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
+        let outcome = ModalDialog::new("删除选中")
+            .min_width(380.0)
+            .confirm("删除")
+            .cancel("取消")
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
                 ui.label(format!(
                     "将把 {} 个文件（共 {:.1} MB）移入系统回收站：",
                     n,
@@ -930,21 +872,10 @@ impl App {
                 ));
                 ui.weak("回收站中可还原");
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // right_to_left：先声明的在右侧——「删除」主操作最右
-                        if ui.button("删除").clicked() {
-                            confirmed = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
             });
-        if confirmed {
+        if outcome.confirm {
             self.delete_confirmed();
-        } else if cancelled {
+        } else if outcome.cancel {
             self.delete_confirm = None;
         }
     }

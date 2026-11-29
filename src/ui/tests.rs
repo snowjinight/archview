@@ -1,6 +1,7 @@
 //! ui 模块单元测试。
 
 use super::{App, PlayMode};
+use super::dialog::ModalDialog;
 use egui::Widget as _;
 
 /// 磁盘预检的 LRU 换出量计算：缓存未满不换出；超限部分换出但
@@ -2428,4 +2429,103 @@ fn prefetch_serial_chain_current_first_then_plus1_then_minus1() {
     assert!(app.error.is_none(), "串行链全程无错误");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 模态对话框统一按键层（dialog.rs ModalDialog）：Enter=确认 / Esc=取消，
+/// 经 ctx.run_ui 注入真实 Key 事件钉死语义。四条规则：
+/// - 有确认/取消按钮：Enter 置 confirm、Esc 置 cancel
+/// - confirm_enabled=false：主按钮与 Enter 一同失效（防非法输入提交）
+/// - 纯展示窗（无按钮）：Enter/Esc 均不置位（进度窗防误触）
+#[test]
+fn modal_dialog_enter_confirm_escape_cancel() {
+    let ctx = egui::Context::default();
+    let key_raw = |key: egui::Key| {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+            physical_key: None,
+        });
+        raw
+    };
+    // run_ui 闭包须返回 ()，结果落到外层变量
+    let mut out = None;
+    let mut probe = false;
+    // Enter=确认
+    ctx.run_ui(key_raw(egui::Key::Enter).take(), |ctx| {
+        out = Some(ModalDialog::new("t").confirm("确定").cancel("取消").show(ctx, |_| {}))
+    })
+    .drop_without_applying_deltas();
+    let o = out.take().unwrap();
+    assert!(o.confirm && !o.cancel, "Enter 应确认");
+    // Esc=取消
+    ctx.run_ui(key_raw(egui::Key::Escape).take(), |ctx| {
+        out = Some(ModalDialog::new("t").confirm("确定").cancel("取消").show(ctx, |_| {}))
+    })
+    .drop_without_applying_deltas();
+    let o = out.take().unwrap();
+    assert!(o.cancel && !o.confirm, "Esc 应取消");
+    // confirm_enabled=false：Enter 不触发（取消仍可达）
+    ctx.run_ui(key_raw(egui::Key::Enter).take(), |ctx| {
+        out = Some(
+            ModalDialog::new("t")
+                .confirm("开始")
+                .confirm_enabled(false)
+                .cancel("取消")
+                .show(ctx, |_| {}),
+        )
+    })
+    .drop_without_applying_deltas();
+    let o = out.take().unwrap();
+    assert!(!o.confirm && !o.cancel, "禁用态 Enter 不得确认");
+    // 纯展示窗（进度窗形态）：Enter/Esc 均不置位
+    ctx.run_ui(key_raw(egui::Key::Escape).take(), |ctx| {
+        out = Some(ModalDialog::new("t").show(ctx, |_| {}));
+        probe = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    })
+    .drop_without_applying_deltas();
+    let o = out.take().unwrap();
+    assert!(!o.confirm && !o.cancel && !probe, "无按钮窗不收 Enter/Esc");
+}
+
+/// 模态对话框在场判定（App::modal_dialog_open，nav.rs 全局快捷键让位的
+/// 唯一门控）：密码/下一包选择/编码确认/删除确认计入；进度窗（编码中）
+/// 不计入——明示「可继续浏览」，全局键照常（回车仍可全屏）
+#[test]
+fn modal_dialog_open_matrix() {
+    let mut app = App::new_for_test(crate::config::Config::default());
+    assert!(!app.modal_dialog_open(), "无对话框 = 不在场");
+    // 密码输入（打开阶段形态）
+    app.pw_prompt = Some(super::PwPrompt {
+        kind: super::PwKind::Open(std::path::PathBuf::from("a.7z")),
+        input: String::new(),
+        wrong: false,
+    });
+    assert!(app.modal_dialog_open(), "密码窗在场应让位");
+    app.pw_prompt = None;
+    // 下一包选择
+    app.next_archive_prompt = Some(super::NextArchivePrompt {
+        archives: vec![std::path::PathBuf::from("b.7z")],
+        sel: 0,
+        at_end: false,
+    });
+    assert!(app.modal_dialog_open(), "下一包选择窗在场应让位");
+    app.next_archive_prompt = None;
+    // 删除确认
+    app.delete_confirm = Some(super::DeleteConfirm { targets: vec![0] });
+    assert!(app.modal_dialog_open(), "删除确认窗在场应让位");
+    app.delete_confirm = None;
+    // 编码进度窗（EncodeJob）：纯展示，全局键照常
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    app.encode_job = Some(super::EncodeJob {
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rx,
+        out: std::path::PathBuf::from("out.mp4"),
+        started: std::time::Instant::now(),
+        progress: 0.0,
+    });
+    assert!(!app.modal_dialog_open(), "进度窗不拦截全局键");
 }

@@ -134,7 +134,7 @@ impl App {
         // 这些场景收不到 key-up——事件被编辑器/对比键表消费、搜索框接管、
         // 或窗口失焦（alt-tab）后 winit 不再送事件。用确定性信号替代旧的
         // 10s 超时兜底，事件驱动无任意时限
-        if self.config_editor.is_some()
+        if self.modal_dialog_open()
             || self.compare.is_some()
             || self.player.is_none()
             || ctx.memory(|m| m.focused()) == Some(search_box_id())
@@ -146,11 +146,16 @@ impl App {
         {
             self.arrow_hold = None;
         }
-        // config.toml 编辑器在场：键盘只归编辑器。回车/方向键/空格/字母在
-        // 编辑器里都是编辑操作，全局快捷键若照常消费会抢键（实测回车误触
-        // 全屏、←/→ 误触 seek）。早退后事件流不再被 retain 掉，编辑器的
-        // TextEdit 原生收键，Ctrl+S / Ctrl+/ 检测也读同一事件流
-        if self.config_editor.is_some() {
+        // 模态对话框在场（密码/下一包选择/编码确认/删除确认/config 编辑器，
+        // 判定见 App::modal_dialog_open）：键盘整体让位给对话框——Enter=确认
+        //（不进全屏）、Esc=取消（不退全屏）、字母/空格不触发播放键（对话框
+        // 内的 TextEdit 要收字符）。事件流原样保留，由各对话框（dialog.rs
+        // ModalDialog 统一按键层）同帧自行读取。config 编辑器虽无 Enter/Esc
+        // 语义，同样让位：回车/方向键/字母在编辑器里都是编辑操作，全局键
+        // 若照常消费会抢键（实测回车误触全屏、←/→ 误触 seek）。早退后事件
+        // 流不再被 retain 掉，编辑器的 TextEdit 原生收键，Ctrl+S / Ctrl+/
+        // 检测也读同一事件流
+        if self.modal_dialog_open() {
             return;
         }
         // 列表选择快捷键（Ctrl+A 全选 / Ctrl+Q 清除全部选中）。让位：搜索
