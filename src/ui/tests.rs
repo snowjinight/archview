@@ -763,22 +763,31 @@ fn virtual_list_track_scroll_from_manually_scrolled_position() {
 ///
 /// 造包：6 × 1MB 伪随机 jpg 压进同一 folder（solid）；
 /// 下游预取 3MB（窗口 = 目标 + 2 个下游条目，恰好 3MB）、上游预取
-/// 关闭（聚焦下游滑动）。跳动链 0 → 1 → 0 → 2 → 1 → 0 →（等解净）
-/// → 5 → 0，逐步断言：
-/// - 批内切换（步骤 2）：窗口 [0,1,2]→[1,2,3] 平移（0 出窗、3 进窗），
-///   cancel 句柄不变（解码线程不重启）、started 不重置、画面停在旧目标
-/// - 回跳缓存命中（步骤 3）：点击项在锚点上游 keep——立即播放但会话
-///   纹丝不动（窗口/focus/gen/pending 全保持，后台续解不受回看干扰）
-/// - 向下游点击（步骤 4）：未落地 → 重定向滑窗 [2,3,4]、锚点向下游
-///   推进、gen 自增
-/// - keep 连击（步骤 4b）：回看中连点 1→0 仍全 keep——绝不像旧 focus
-///   踩踏那样"点完 10 再点 11 触发窗口重建"
-/// - 空闲后批外跳（步骤 6）：会话已退出 → 重 spawn（新 cancel）
+/// 关闭（聚焦下游滑动）。跳动链 0 → 1 → 0 →（等解净）→ 4 → 1 → 0
+/// →（等解净）→ 4（回锚点零动作）→ 3 →（删 5 模拟逐出）→ 5 → 0，
+/// 逐步断言：
+/// - 批内切换（步骤 2）：窗口 [0,1,2]→[1,2,3] 平移（0 位图命中出窗、
+///   3 进窗），cancel 句柄不变（解码线程不重启）、started 不重置、
+///   画面停在旧目标
+/// - 回跳缓存命中（步骤 3）：keep——立即播放但会话纹丝不动（批集合/
+///   focus/gen/pending 全保持，后台续解不受回看干扰）
+/// - 向下游点击真未落地项（步骤 4b）：先等批解净再点从未进过任何批的
+///   4 → 重定向滑窗 [4,5]、锚点向下游推进、gen 自增
+/// - keep 连击（步骤 4c）：回看中连点 1→0 仍全 keep——绝不像旧 focus
+///   踩踏那样触发窗口重建
+/// - 回看提醒（步骤 5）：锚点 4 落地时用户在回看 0 → extract_ready 置位
+/// - 回锚点零动作（步骤 5b）：R3——立即播放、不组批、复用线程、清提醒
+/// - 逐出后点已缓存项零动作 + 点未缓存项才补解（步骤 5c）
 /// - 整窗已落地（步骤 7）：不重定向会话，直接播放
-/// - 终态：全部条目落地且内容无误、无错误、会话干净退出
+/// - 终态：全部条目落地且内容无误、无错误、会话驻留待命
 ///
-/// 时序说明：断言点都紧跟在目标落地之后（μs 级），此时解码线程正
-/// 在解下一个 1MB 条目（百 ms 级），"未落地"状态窗口期充足，不抖
+/// 时序纪律（flake 根治，2026-11-29）：解码线程落地 1MB 条目是毫秒级，
+/// 与断言并发——凡窗口断言一律用 `assert_window_suffix`（solid 流按
+/// 物理序落地并同步移出 targets，正确实现下窗口恒为期望批序列的后缀，
+/// 机器快慢只改变后缀起点，不改变性质）；凡位图/画面（playing/
+/// extract_ready/pending）断言只依赖本测试自己 poll 消费过的消息
+/// （无 poll 即无变化，天然确定性）；"点击未落地项"的前提必须靠
+/// wait_drained 解净静止点 + 从未进批的条目构造，不赌线程进度
 #[test]
 fn sliding_window_smoke_in_batch_back_and_forth() {
     use crate::vfs::sevenz_vfs::SevenzVFS;
@@ -882,12 +891,29 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
     });
 
     // 会话当前窗口（下标升序）
-    let window = |app: &super::App| -> Vec<usize> {
+    fn window_of(app: &super::App) -> Vec<usize> {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
         let mut v: Vec<usize> = st.targets.values().map(|(i, _)| *i).collect();
         v.sort_unstable();
         v
-    };
+    }
+    // 窗口后缀断言（机器速度无关）：解码线程落地即同步把条目移出
+    // targets（rename 后 targets.remove 与测试断言并发），solid 流按物理序
+    // 落地，故正确实现下 window() 恒为期望批序列减去已落地前缀 = 期望序列
+    // 的**后缀**。快机器断言时可能已多落地几项、慢机器少几项，后缀匹配让
+    // 两种时序都 PASS；若 keep/去重误改批集合（引入非期望条目或乱序），
+    // 后缀断言照样失败——回归检测能力不丢
+    fn assert_window_suffix(app: &super::App, expected: &[usize], what: &str) {
+        let got = window_of(app);
+        assert!(
+            got.len() <= expected.len(),
+            "{what}: 窗口 {got:?} 超出期望批 {expected:?}（混入不该在批内的条目）"
+        );
+        assert!(
+            got.as_slice() == &expected[expected.len() - got.len()..],
+            "{what}: 窗口 {got:?} 不是期望批 {expected:?} 的后缀（批内容/顺序错位）"
+        );
+    }
     // 模拟 UI 主循环：轮询消息直到目标开播（60s 兜底防死等）
     fn wait_playing(app: &mut super::App, idx: usize, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -902,29 +928,26 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
-    // 等条目落地出窗（targets 移除）：消除断言窗口期里"落地恰好
-    // 把条目移出 pending"与"点击动没动窗口"两种效应的混淆
-    fn wait_pending_drop(app: &mut super::App, idx: usize, what: &str) {
-        let in_window = |app: &super::App| {
-            app.archive
-                .as_ref()
-                .unwrap()
-                .session
-                .lock()
-                .unwrap()
-                .targets
-                .values()
-                .any(|(i, _)| *i == idx)
-        };
+    // 等批解净驻留（确定性静止点）：targets 清空 + idle + alive——批内全部
+    // 落地且 FileDone 已被本循环排空。此后"已落地/位图置位/画面停留"类
+    // 断言不再与解码线程竞争时序
+    fn wait_drained(app: &mut super::App, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while in_window(app) {
-            if std::time::Instant::now() > deadline {
-                panic!("{what}超时：entry {idx} 仍在窗口");
+        loop {
+            app.poll_extract();
+            let drained = {
+                let st = app.archive.as_ref().unwrap().session.lock().unwrap();
+                app.extract.as_ref().is_some_and(|j| j.idle)
+                    && st.alive
+                    && st.targets.is_empty()
+            };
+            if drained {
+                return;
             }
+            assert!(std::time::Instant::now() <= deadline, "{what}超时");
             if let Some(e) = &app.error {
                 panic!("{what}时出错: {e}");
             }
-            app.poll_extract();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
@@ -936,7 +959,7 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
     let started1 = j.started;
     assert_eq!(j.entry_idx, 0);
     assert_eq!(j.batch_len, 3);
-    assert_eq!(window(&app), vec![0, 1, 2], "首窗应为 [0,1,2]");
+    assert_window_suffix(&app, &[0, 1, 2], "首窗应为 [0,1,2]");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
         assert_eq!(st.focus, Some(0));
@@ -958,11 +981,7 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
         j.started, started1,
         "批内切换（was_pending）不应重置覆盖层宽限起点"
     );
-    assert_eq!(
-        window(&app),
-        vec![1, 2, 3],
-        "窗口应滑动：0 已落地出窗、3 进窗"
-    );
+    assert_window_suffix(&app, &[1, 2, 3], "窗口应滑动：0 位图命中出窗、3 进窗");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
         assert_eq!(st.focus, Some(1));
@@ -971,12 +990,16 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
     assert_eq!(app.playing, Some(0), "新目标落地前画面应停在旧目标");
     wait_playing(&mut app, 1, "批内切换后 p01 落地自动播放");
 
-    // ---- 步骤 3：回跳 1→0（缓存命中 + 点击项在锚点上游 → keep：会话纹丝不动）----
-    let w3 = window(&app); // 快照（= 步骤 2 窗口减已落地项，如 {2,3}）
+    // ---- 步骤 3：回跳 0（缓存命中 → keep：会话纹丝不动）----
+    // 线程正在异步落地 2/3：窗口随时收缩、FileDone(2) 可能与 (1) 同拍被
+    // poll 排空（位图提前置位）——两种时序下 keep 断言都必须成立：窗口用
+    // 后缀断言容忍落地进度；位图/画面断言只依赖已被本测试 poll 消费过的
+    // 消息（无 poll 即无变化，确定性）。keep 误改批集合（旧 focus 踩踏病）
+    // 会引入非期望条目，后缀断言照样失败——回归检测能力不丢
     let pend3 = app.extract.as_ref().unwrap().pending.clone();
     app.start_extract(0);
     assert_eq!(app.playing, Some(0), "keep 缓存命中应立即播放");
-    assert_eq!(window(&app), w3, "keep 不碰会话：窗口保持不动");
+    assert_window_suffix(&app, &[1, 2, 3], "keep 不碰会话：批集合保持 [1,2,3]");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
         assert_eq!(st.focus, Some(1), "锚点只向下游推进：keep 不改 focus");
@@ -990,83 +1013,70 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
         assert!(Arc::ptr_eq(&j.cancel, &cancel1), "keep 不重启解码线程");
     }
     app.start_extract(0); // 再点同项：去重早退，会话仍不动
-    assert_eq!(window(&app), w3);
+    assert_window_suffix(&app, &[1, 2, 3], "去重早退不动会话");
     assert_eq!(app.next_gen, 2);
 
-    // ---- 步骤 4：向下游点击 2（未落地 → 重定向滑窗 [2,3,4]、锚点推进）----
-    app.start_extract(2);
-    assert_eq!(window(&app), vec![2, 3, 4], "点击未落地项应重定向滑窗");
-    assert_eq!(app.playing, Some(0), "2 落地前画面不动");
+    // ---- 步骤 4：等批 [1,2,3] 解净驻留（给"点真未落地项"造稳定前提）----
+    // 旧版此处直接点批内活跃目标 2 断言"未落地重定向"，但 2 是当前批目标、
+    // 落地只差几毫秒：快机器上 FileDone(2) 与 (1) 在 wait_playing 的同一
+    // 次 poll 里被排空 → 位图提前置位 → 点击走 R3 零动作而非重定向 →
+    // 断言随机器快慢概率炸。改为先解净，再点从未进过任何批的 4——位图必
+    // false，前提与机器速度无关
+    wait_drained(&mut app, "等待批 [1,2,3] 解净");
+    assert_eq!(app.playing, Some(0), "解净后画面应停在回看项 p00");
+
+    // ---- 步骤 4b：向下游点击真未落地项 4（重定向 [4,5]、锚点推进）----
+    app.start_extract(4);
+    assert_window_suffix(&app, &[4, 5], "点击未落地项应重定向滑窗 [4,5]");
+    assert_eq!(app.playing, Some(0), "4 落地前画面不动（无 poll 即无消费）");
     assert_eq!(app.next_gen, 3, "重定向自增 gen");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-        assert_eq!(st.focus, Some(2), "锚点随向下游点击推进");
+        assert_eq!(st.focus, Some(4), "锚点随向下游点击推进");
     }
     assert!(Arc::ptr_eq(&app.extract.as_ref().unwrap().cancel, &cancel1));
 
-    // ---- 步骤 4b：keep 连击（用户场景：回看中连点多个缓存项）----
-    // 0/1 均已落地且在锚点 focus=2 上游：点 1 → keep，紧接着再点 0 →
+    // ---- 步骤 4c：keep 连击（用户场景：回看中连点多个缓存项）----
+    // 0/1 均已落地且在锚点 focus=4 上游：点 1 → keep，紧接着再点 0 →
     // 仍 keep——绝不像旧 focus 踩踏那样"点完 10 再点 11 触发窗口重建"
-    // 先等 2 落地出窗（消除断言窗口期里"落地恰把 2 移出 pending"的
-    // 竞态——keep 断言要证的是"点击不动窗口"，不能混入落地效应）
-    wait_pending_drop(&mut app, 2, "4b 前等待 p02 落地出窗");
-    let w4 = window(&app); // 快照（此刻窗内仅剩未落地项）
     app.start_extract(1);
     assert_eq!(app.playing, Some(1), "keep 应立即播放");
-    assert_eq!(window(&app), w4, "连点缓存项不应动窗口");
+    assert_window_suffix(&app, &[4, 5], "连点缓存项不应动窗口");
     assert_eq!(app.next_gen, 3, "keep 不自增 gen");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-        assert_eq!(st.focus, Some(2), "连点缓存项不让锚点回退上游");
+        assert_eq!(st.focus, Some(4), "连点缓存项不让锚点回退上游");
     }
     app.start_extract(0);
     assert_eq!(app.playing, Some(0));
-    assert_eq!(window(&app), w4);
+    assert_window_suffix(&app, &[4, 5], "连点缓存项不应动窗口");
     assert_eq!(app.next_gen, 3);
 
-    // ---- 步骤 5：等整批解净（批完成驻留：真暂停后线程不退出）----
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        app.poll_extract();
-        let drained = {
-            let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-            app.extract.as_ref().is_some_and(|j| j.idle)
-                && st.alive
-                && st.targets.is_empty()
-        };
-        if drained {
-            break;
-        }
-        assert!(std::time::Instant::now() <= deadline, "等待窗口解净超时");
-        if let Some(e) = &app.error {
-            panic!("解净阶段出错: {e}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    // keep 后 j.entry_idx 停在 0 且 playing==Some(0)：FileDone 不切画面、
-    // 批完成兜底补播（playing != Some(entry_idx)）也不触发——keep 的安全性
+    // ---- 步骤 5：等批 [4,5] 解净（批完成驻留：真暂停后线程不退出）----
+    // 锚点 4 落地时用户在回看 0（keep 改写了 j.entry_idx）：自动播放被吞
+    // → 应置"解压完成待消费"提醒（顶栏一键回锚点的依据）。FileDone(4)/(5)
+    // 全部由本循环消费，提醒置位与画面停留均为确定性终态
+    wait_drained(&mut app, "等待窗口 [4,5] 解净");
     assert_eq!(app.playing, Some(0), "解净后画面应停在回看项 p00");
-    // 锚点 2 落地时用户在回看（自动播放被吞）→ 应置"解压完成待消费"提醒
     assert!(
         app.extract_ready,
         "回看中锚点落地应置解压完成提醒（顶栏提醒的依据）"
     );
 
-    // ---- 步骤 5b：批完成驻留后跳回锚点（R3 零动作 + 点未缓存项才组批）----
-    // 驻留会话 alive=true。锚点 2 已落地 → R3 零动作守卫：立即播放、
-    // 不组批、不重定向、gen 不自增（停留已缓存区后台零活动，预取全部
-    // 变为"翻到未缓存项才触发"的搭车福利）
+    // ---- 步骤 5b：批完成驻留后跳回锚点 4（R3 零动作 + 点未缓存项才组批）----
+    // 驻留会话 alive=true。锚点 4 已落地 → R3 零动作守卫：立即播放、
+    // 不组批、不重定向、gen 不自增
     assert_eq!(
         app.last_focus,
-        Some(2),
+        Some(4),
         "批完成后 last_focus 应保留（回到锚点的依据）"
     );
     assert_eq!(
         app.archive.as_ref().unwrap().session.lock().unwrap().focus,
-        Some(2),
+        Some(4),
         "批完成后 focus 锚点应保留"
     );
-    app.start_extract(2);
+    app.start_extract(4);
     let cancel2 = app
         .extract
         .as_ref()
@@ -1077,117 +1087,75 @@ fn sliding_window_smoke_in_batch_back_and_forth() {
         Arc::ptr_eq(&cancel2, &cancel1),
         "回锚点零动作应复用解码线程（cancel 句柄不变）"
     );
-    assert_eq!(app.playing, Some(2), "锚点已落地应立即播放");
+    assert_eq!(app.playing, Some(4), "锚点已落地应立即播放");
     assert!(!app.extract_ready, "跳回锚点播放后提醒应清除");
     assert!(
-        window(&app).is_empty(),
-        "锚点已缓存零动作：下游未落地项不再搭车预取"
+        window_of(&app).is_empty(),
+        "锚点已缓存零动作：批已解净，无未落地项搭车预取"
     );
     assert_eq!(app.next_gen, 3, "零动作不自增 gen");
     {
         let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-        assert_eq!(st.focus, Some(2), "回到锚点不改锚点");
+        assert_eq!(st.focus, Some(4), "回到锚点不改锚点");
         assert!(st.alive, "驻留会话应继续待命");
     }
-    assert_eq!(app.last_focus, Some(2), "回到锚点后 last_focus 保持");
+    assert_eq!(app.last_focus, Some(4), "回到锚点后 last_focus 保持");
 
-    // ---- 步骤 5b'：点到未缓存下游 5 → 组批重定向，驻留会话顺流续解 ----
-    // 这是 R3 新语义下预取的唯一触发路径：翻到未缓存项才组批
-    app.start_extract(5);
-    assert_eq!(window(&app), vec![5], "未缓存下游项应进预取窗口");
-    assert_eq!(app.next_gen, 4, "重定向自增 gen");
-    assert!(
-        Arc::ptr_eq(&app.extract.as_ref().unwrap().cancel, &cancel1),
-        "驻留会话重定向应复用解码线程（cancel 句柄不变）"
-    );
-    // 等预取批（补解 5）收尾，还原"批完成驻留"前提给步骤 5c
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        app.poll_extract();
-        let drained = {
-            let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-            app.extract.as_ref().is_some_and(|j| j.idle)
-                && st.alive
-                && st.targets.is_empty()
-        };
-        if drained {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() <= deadline,
-            "等待预取批收尾超时"
-        );
-        if let Some(e) = &app.error {
-            panic!("预取收尾阶段出错: {e}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    // 预取批补解的 5 应已落地（内容在终态统一比对）；5 是当前期望目标
-    //（j.entry_idx=5，用户点击项），FileDone 落地即播——与旧"回看中预取
-    // 画面停在锚点"不同：R3 后点未缓存项组批，落地播放的就是点击项
+    // ---- 步骤 5c：删 5 模拟逐出 → 点已缓存项零动作 + 点未缓存项才补解 ----
+    // 真实流程里 5 变缺失只有 LRU 逐出/手动清缓存两条路，二者都会同步
+    // 清命中位图（evict_if_needed 返回值/clean_all 后 fill(false)）——
+    // 这里等价模拟逐出效果：删文件 + 清位。随后点已缓存的 3：目标秒开 +
+    // 零动作不补解——用户点的是已缓存项，不该为被逐出的下游项触发
+    // 重定向（用户原话"除非我点到了不在缓存里面的东西"）。last_focus
+    // 保持 4，"回到锚点"仍指向真正的解压位置
     let dest5 = crate::cache::dest_path(&dir.join("cache"), 7, 5, &srcs[5].0);
     assert_eq!(
         std::fs::metadata(&dest5).unwrap().len(),
         srcs[5].1.len() as u64,
-        "预取批应把下游 5 解压落地"
+        "批 [4,5] 应把下游 5 解压落地"
     );
-    assert_eq!(app.playing, Some(5), "落地即播：画面切到点击项 5");
-
-    // ---- 步骤 5c：点已缓存项零动作（R3：逐出回退不触发无谓重定向）----
-    // 删掉 5 的落地文件模拟"未落地的下游"，再点已缓存的 3：目标秒开 +
-    // 零动作不补解——用户点的是已缓存项，不该为被逐出的下游项触发
-    // 重定向（用户原话"除非我点到了不在缓存里面的东西"）。last_focus
-    // 保持 2，"回到锚点"仍指向真正的解压位置
-    // 真实流程里 5 变缺失只有 LRU 逐出/手动清缓存两条路，二者都会同步
-    // 清命中位图（evict_if_needed 返回值/clean_all 后 fill(false)）——
-    // 这里等价模拟逐出效果：删文件 + 清位
     std::fs::remove_file(&dest5).unwrap();
     app.archive.as_mut().unwrap().cached[5] = false;
     app.start_extract(3);
     assert_eq!(app.playing, Some(3), "已缓存目标应立即播放");
     assert!(
-        window(&app).is_empty(),
+        window_of(&app).is_empty(),
         "点已缓存项零动作：缺失的下游 5 不触发预取重定向"
     );
-    assert_eq!(app.next_gen, 4, "零动作不自增 gen");
+    assert_eq!(app.next_gen, 3, "零动作不自增 gen");
     assert_eq!(
         app.last_focus,
-        Some(5),
-        "零动作不推进 last_focus（保持 5b' 未缓存组批推进的解压锚点）"
+        Some(4),
+        "零动作不推进 last_focus（保持批 [4,5] 的解压锚点）"
     );
     assert!(!app.extract_ready, "缓存命中不应置位提醒");
-    // 点到未缓存的 5 才补解（R3 后预取的唯一触发路径）；last_focus 保持 5
+    // 点到未缓存的 5 才补解（R3 后预取的唯一触发路径）；last_focus 推进到 5
     app.start_extract(5);
-    assert_eq!(window(&app), vec![5], "未缓存 5 应进预取窗口");
-    assert_eq!(app.next_gen, 5, "预取重定向自增 gen");
+    assert_window_suffix(&app, &[5], "未缓存 5 应进预取窗口");
+    assert_eq!(app.next_gen, 4, "预取重定向自增 gen");
     assert_eq!(app.last_focus, Some(5), "重复点击同项补解不改变锚点");
-    // 等预取批（补解 5）收尾，还原全落地前提给步骤 7
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        app.poll_extract();
-        let drained = {
-            let st = app.archive.as_ref().unwrap().session.lock().unwrap();
-            app.extract.as_ref().is_some_and(|j| j.idle)
-                && st.alive
-                && st.targets.is_empty()
-        };
-        if drained {
-            break;
-        }
-        assert!(std::time::Instant::now() <= deadline, "5c 预取收尾超时");
-        if let Some(e) = &app.error {
-            panic!("5c 预取收尾阶段出错: {e}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    assert!(
+        Arc::ptr_eq(&app.extract.as_ref().unwrap().cancel, &cancel1),
+        "驻留会话重定向应复用解码线程（cancel 句柄不变）"
+    );
+    wait_drained(&mut app, "5c 预取收尾");
+    // 补解的 5 应重新落地（内容在终态统一比对）；5 是当前期望目标
+    //（j.entry_idx=5，用户点击项），FileDone 落地即播
+    assert_eq!(
+        std::fs::metadata(&dest5).unwrap().len(),
+        srcs[5].1.len() as u64,
+        "预取批应把下游 5 重新解压落地"
+    );
+    assert_eq!(app.playing, Some(5), "落地即播：画面切到点击项 5");
 
-    // ---- 步骤 7：再点 0（整窗已落地：不重定向会话，直接播放）----
+    // ---- 步骤 7：再点 0（整包已落地：不重定向会话，直接播放）----
     app.start_extract(0);
     assert_eq!(app.playing, Some(0), "整窗已落地应直接播放");
     assert!(
-        window(&app).is_empty(),
+        window_of(&app).is_empty(),
         "整窗已落地不应重定向（空 targets 会误杀解码线程）"
     );
+    assert_eq!(app.next_gen, 4, "直接播放不重定向（gen 不自增）");
 
     // ---- 终态：全部落地 + 内容无误 + 批完成驻留（会话活着待命）----
     for (i, (name, expect)) in srcs.iter().enumerate() {
