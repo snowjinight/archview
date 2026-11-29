@@ -536,13 +536,23 @@ impl App {
         // IO 调度预算：整体替换（已在途请求不受影响，超发只在新发牌时收回）
         self.io.reload(&new_cfg.io);
         // 播放器统一销毁 + 播放中重播当前项（新配置全量生效，replay_current
-        // 与控制栏「重播」按钮共用同一链路）；未播放时销毁后无重放动作
+        // 与控制栏「重播」按钮共用同一链路）；未播放时销毁后无重放动作。
+        // 对比模式走 compare_replay（原地重建全部栏位并留在对比模式，
+        // 与控制栏 ↺ 同一链路）——replay_current 在对比态是空转路径
+        // （playing=None 早退），旧配置残留在栏位参数里
         self.cfg = new_cfg;
         // 扩展名分类 / 排序变化 → 重建列表视图（含行缓存、两类计数）
         self.rebuild_view();
+        let in_compare = self.compare.is_some();
         let replayed = self.playing.is_some();
-        self.replay_current();
-        let note = if replayed {
+        if in_compare {
+            self.compare_replay();
+        } else {
+            self.replay_current();
+        }
+        let note = if in_compare {
+            "；对比栏位已按新配置重载"
+        } else if replayed {
             "；当前播放项已按新配置重载"
         } else {
             ""
@@ -551,12 +561,12 @@ impl App {
         tracing::info!("配置已重载（菜单触发）{note}");
     }
 
-    /// 重播当前播放项（控制栏「重播」按钮与配置重载共用链路）：销毁播放器
-    /// （下次装载按当前配置重建，mpv vo/hwdec 等启动期选项全量生效）+ 图片
-    /// 态丢当前条目显示缓存（request 幂等会跳过已缓存条目，不丢则新解码
-    /// 配置不生效）+ play 重放；对比模式由 play() 统一清场退出。per-file
-    /// 对比度随 contrast_map 记忆保留（装载点/上传期自动对齐）。未播放时仅销毁
-    /// 播放器（下次播放按当前配置重建），无重放动作
+    /// 重播当前播放项（控制栏「重播」按钮与配置重载共用链路，对比模式由
+    /// 调用方改道 compare_replay）：销毁播放器（下次装载按当前配置重建，
+    /// mpv vo/hwdec 等启动期选项全量生效）+ 图片态丢当前条目显示缓存
+    /// （request 幂等会跳过已缓存条目，不丢则新解码配置不生效）+ play 重放。
+    /// per-file 对比度随 contrast_map 记忆保留（装载点/上传期自动对齐）。
+    /// 未播放时仅销毁播放器（下次播放按当前配置重建），无重放动作
     pub(super) fn replay_current(&mut self) {
         if let Some(gl) = self.gl.as_deref() {
             if let Some(p) = self.player.as_mut() {
@@ -2960,8 +2970,8 @@ impl App {
                         // 列表（自动下一个）→ 循环。三态同色不高亮（↻ 与重播
                         // 键 ↺ 形近，图标带上标 1 = "单文件"循环区分，颜色与
                         // 其它按钮统一）。点击循环 play_mode 记忆态，与 L 键
-                        // 同口径（L 键同样不按模式门控）；图片/对比模式无即时
-                        // 效果，仅为下一个视频预置模式
+                        // 同口径全模式通用（不按模式门控）：视频=实时切换，
+                        // 图片/对比/未打开=预置下一个视频的播放模式
                         let (icon, tip) = match self.play_mode {
                             PlayMode::Hold => {
                                 // ▶I：播完即停（剪辑"播到出点"隐喻）。

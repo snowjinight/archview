@@ -335,7 +335,8 @@ enum ListTab {
     Image,
 }
 
-/// 视频播放模式（三态，图片不适用——图片用 slideshow 自动翻页）。
+/// 视频播放模式（三态；仅对视频生效——图片用 slideshow 自动翻页。
+/// L 键与控制栏末槽键全模式通用：非视频模式下操作即预置，下次播放视频生效）。
 /// L 键/控制栏按钮循环切换：Hold → List → Loop
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PlayMode {
@@ -438,8 +439,9 @@ pub struct App {
     frame_start: Option<std::time::Instant>,
     // 帧率自检累计：(窗口起点, 帧数)，每 5s 输出一条 debug 日志
     fps_acc: (std::time::Instant, u32),
-    // 视频播放模式（三态，图片不适用——图片用 slideshow）：默认定格
-    //（播完停在末帧），L 键/控制栏按钮循环切换 Hold→List→Loop
+    // 视频播放模式（三态，仅对视频生效——图片用 slideshow）：默认定格
+    //（播完停在末帧），L 键/控制栏按钮全模式通用循环切换 Hold→List→Loop
+    //（非视频模式下操作 = 预置，下次播放视频生效）
     play_mode: PlayMode,
     // 列表播放 EOF 推进防重入：已处理过 EOF 的条目。推进无效果时（列表
     // 末尾停住/目标需先解压）防每帧重复触发；eof 复位时自动清空

@@ -104,7 +104,7 @@ impl App {
     /// ↑/↓=模式分治：图片=缩放步进、视频=音量±5；M=静音（仅视频；
     /// 真相在 cfg，未播放/未开文件也可预设），
     /// PgUp/PgDn=上一个/下一个，
-    /// L=视频播放模式三态循环（定格→列表→循环），
+    /// L=播放模式三态循环（定格→列表→循环；全模式通用，非视频模式为预置），
     /// N=打开下一个压缩包，B=回到锚点，回车=全屏切换，Esc=退出全屏；
     /// 图片模式：+/−/↑/↓=缩放（锚视口中心），0=100%，Home=适应窗口，
     /// R=顺时针旋转 90°，1-5=评星，Q=清除评级；Ctrl+A=全选、Ctrl+Q=清除
@@ -242,7 +242,7 @@ impl App {
         let mut hold_press = 0i32;
         // 方向键释放（tap 补发 + 清除连发）
         let mut hold_release = false;
-        // L=视频播放模式三态循环（定格→列表→循环）
+        // L=播放模式三态循环（定格→列表→循环，全模式通用）
         let mut loop_toggle = false;
         // 回车=切换全屏；Esc=退出全屏（仅全屏时消费，避免抢其它控件的 Esc）
         let mut fs_toggle = false;
@@ -284,8 +284,10 @@ impl App {
                         do_mute = true;
                         return false;
                     }
-                    // L 同理（仅视频模式；图片有自己的自动翻页开关）
-                    if (t == "l" || t == "L") && !img_mode {
+                    // L 同理：全模式通用（不按模式门控）——视频=实时切换，
+                    // 图片/对比/未打开=预置下一个视频的播放模式（与控制栏
+                    // 末槽播放模式键同口径）
+                    if t == "l" || t == "L" {
                         loop_toggle = true;
                         return false;
                     }
@@ -438,8 +440,9 @@ impl App {
                         contrast_down = true;
                         false
                     }
-                    // L=视频播放模式切换（图片模式不响应）
-                    egui::Key::L if m.is_none() && !img_mode => {
+                    // L=播放模式三态循环（全模式通用：视频=实时切换，
+                    // 图片/对比/未打开=预置下一个视频的模式）
+                    egui::Key::L if m.is_none() => {
                         loop_toggle = true;
                         false
                     }
@@ -531,7 +534,7 @@ impl App {
                 p.toggle_pause();
             }
         }
-        // L：视频播放模式三态循环（定格→列表→循环）
+        // L：播放模式三态循环（定格→列表→循环，全模式通用）
         if loop_toggle {
             self.cycle_play_mode();
         }

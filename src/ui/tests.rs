@@ -1986,12 +1986,12 @@ fn replay_current_full_upgrade_inflight_and_contrast_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 重播链路冒烟（对比模式 + 空态防御）：对比会话在场时重播 = 退出对比
-/// 回落单图重放（play() 统一清场：会话丢弃、LRU 保护集清空、rawdec 清空）；
-/// 未播放/无包时重播为安全 no-op（按钮未播放态根本不出现，此处钉死
-/// 防御语义：不 panic、不动状态）
+/// 重播链路冒烟（对比模式 + 空态防御）：对比会话在场时重播走 compare_replay
+/// = **留在对比模式**、栏位按当前配置原地重建（key 不变、显示缓存双清）；
+/// 未播放/无包时 replay_current 为安全 no-op（按钮未播放态根本不出现，此处
+/// 钉死防御语义：不 panic、不动状态）
 #[test]
-fn replay_current_exits_compare_and_noop_safe() {
+fn replay_routes_compare_reload_and_noop_safe() {
     // 空态 1：全新 app（无包无播放）——replay 仅尝试销毁播放器（本为
     // None），无重放动作，不 panic
     let mut cfg = crate::config::Config::default();
@@ -2008,8 +2008,8 @@ fn replay_current_exits_compare_and_noop_safe() {
     app.replay_current();
     assert_eq!(app.playing, None);
 
-    // 对比模式重播：退出对比 + 保持当前条目
-    app.playing = Some(0);
+    // 对比模式重播：留在对比模式 + 栏位重建 + 缓存双清（控制栏 ↺ 与
+    // 配置热重载共用同一链路 compare_replay）
     let pane = |i: usize| super::compare::ComparePane {
         idx: i,
         key: (11, i),
@@ -2024,9 +2024,12 @@ fn replay_current_exits_compare_and_noop_safe() {
         ..Default::default()
     });
     app.img.set_shown_multi(vec![(11, 0), (11, 1)]);
-    app.replay_current();
-    assert!(app.compare.is_none(), "重播应退出对比模式");
-    assert_eq!(app.playing, Some(0), "退出对比后回落单图重放当前条目");
+    app.compare_replay();
+    let s = app.compare.as_ref().expect("对比重播必须留在对比模式");
+    assert_eq!(s.panes.len(), 2, "栏数不变");
+    assert_eq!(s.panes[0].key, (11, 0), "栏位 key 不变（原地重建）");
+    assert_eq!(s.panes[1].key, (11, 1));
+    assert!(s.panes.iter().all(|p| p.landed), "重建栏位重查落地态");
     assert!(app.error.is_none(), "重播全程无错误");
 
     let _ = std::fs::remove_dir_all(&dir);

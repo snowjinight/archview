@@ -1148,28 +1148,34 @@ impl App {
         }
     }
 
-    /// 对比模式重播（控制栏 ↺）：按当前配置重载全部栏位并**留在对比模式**
-    /// ——与视频（销毁播放器重建）、单图（丢缓存重解码）同一"重播 = 重新
-    /// 装载当前内容"语义。图片栏 img.invalidate（重载后 compare_tick 自愈
-    /// 补发解码请求），raw 栏清帧/失败缓存（compare_request_raw_frames 幂等
-    /// 守卫失效后每帧补发重解）；会话状态（缩放/游标/主栏/滑动域）不动。
-    /// RawErr/Unsupported 栏是建栏时的一次性判定，重载不重估
+    /// 对比模式重播（控制栏 ↺ 与配置热重载共用链路）：按当前配置**原地
+    /// 重建全部栏位**并留在对比模式——栏位分类（Image/Raw/RawErr）、raw
+    /// 预设参数、落地态全部重估（build_compare_pane 内部走 cfg.raw_demux
+    /// 新配置）；zoom/center/cursor/master/autoplay 等会话状态保留，webp
+    /// 嗅探结果按 key 复用（已知动画栏直接改判）。旧缓存全量重载：显示
+    /// 缓存丢（compare_tick 自愈/对齐补发重解码），raw 帧/失败/在途清
+    /// （request 幂等守卫失效重解）——重建后 kind 可能因预设增删改判，
+    /// 保守对全部栏键双清（img+rawdec，未命中为无害 no-op），宁多勿漏。
+    /// 与视频（销毁播放器重建）、单图（丢缓存重解码）同一"重播 = 按当前
+    /// 配置重新装载当前内容"语义
     pub(super) fn compare_replay(&mut self) {
-        let Some(s) = &self.compare else { return };
-        for p in &s.panes {
-            if matches!(p.kind, PaneKind::Image) {
-                // imgview::invalidate 本就是 config 热重载重放入口：清显示
-                // 缓存 + 摘在途（迟到产物按代次丢弃），下次 request 全新解码
-                self.img.invalidate(p.key);
-            }
+        if self.compare.is_none() || self.archive.is_none() {
+            return;
         }
-        let raw_keys: Vec<ImgKey> = s
-            .panes
-            .iter()
-            .filter(|p| matches!(p.kind, PaneKind::Raw(_)))
-            .map(|p| p.key)
-            .collect();
-        self.rawdec.invalidate(&raw_keys);
+        // take 出会话再重建：build_compare_pane 需要完整 &self（读 cfg/
+        // archive），不与 self.compare 的借用冲突
+        let mut s = self.compare.take().expect("checked");
+        let a = self.archive.as_ref().expect("checked");
+        for p in &mut s.panes {
+            *p = self.build_compare_pane(a, p.idx);
+        }
+        let keys: Vec<ImgKey> = s.panes.iter().map(|p| p.key).collect();
+        for k in &keys {
+            self.img.invalidate(*k);
+        }
+        self.rawdec.invalidate(&keys);
+        self.compare = Some(s);
+        self.egui_ctx.request_repaint();
     }
 }
 
@@ -1211,6 +1217,9 @@ impl App {
         // W/S = 对比度步进（通用键补位）：当前全部栏各调一步（对比场景调
         // 对比度通常为公平比较，逐栏同调；见 compare_adjust_contrast）
         let (mut contrast_up, mut contrast_down) = (false, false);
+        // L = 播放模式三态循环（通用键补位，全模式通用）：对比态无视频在播，
+        // 语义 = 预置下一个视频的播放模式（与控制栏末槽播放模式键同口径）
+        let mut loop_toggle = false;
         ctx.input_mut(|i| {
             i.events.retain(|e| {
                 // IME 下字母键常只产 Text 事件（无 Key 事件），W/S 两路都收
@@ -1253,6 +1262,13 @@ impl App {
                     }
                     if t == "n" || t == "N" {
                         ask_next = true;
+                        return false;
+                    }
+                    // L 同理：播放模式预置（全模式通用，与主键表 L 臂同口径；
+                    // 此前对比键表未补位——主键表 L 臂被模态短路拦下，IME 下
+                    // 更是两头都收不到，L 在对比模式彻底失灵）
+                    if t == "l" || t == "L" {
+                        loop_toggle = true;
                         return false;
                     }
                     return true;
@@ -1353,6 +1369,11 @@ impl App {
                         contrast_down = true;
                         false
                     }
+                    // L = 播放模式三态循环（全模式通用，见 loop_toggle 声明处）
+                    egui::Key::L => {
+                        loop_toggle = true;
+                        false
+                    }
                     // ↑/↓ = 缩放步进（与 +/− 同义，同单图模式心智：图片态
                     // 上下箭头即缩放；fit 为底，↓ 在 fit 态无事可做）
                     egui::Key::ArrowUp => {
@@ -1425,6 +1446,10 @@ impl App {
         // compare_toggle_autoplay）
         if autoplay_toggle {
             self.compare_toggle_autoplay(ctx);
+        }
+        // L：播放模式预置（全模式通用，与主键表 / 控制栏末槽键同口径）
+        if loop_toggle {
+            self.cycle_play_mode();
         }
         if zin {
             if let Some(s) = &mut self.compare {
