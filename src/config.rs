@@ -144,9 +144,9 @@ pub struct CacheConfig {
 pub struct MediaConfig {
     pub video_extensions: Vec<String>,
     pub image_extensions: Vec<String>,
-    /// 单媒体文件入口（拖入文件/SendTo/命令行/「打开媒体文件」）对其所在
+    /// 单媒体文件入口（拖入文件/SendTo/命令行/「打开…」选中媒体文件）对其所在
     /// 目录的递归收集深度：1 = 只收集同级媒体文件（默认，防盘根/超大
-    /// 目录全盘扫描）；N = 向下 N 层；0 = 不限制（与「打开媒体目录」一致）
+    /// 目录全盘扫描）；N = 向下 N 层；0 = 不限制（与「打开目录」一致）
     pub file_open_depth: usize,
 }
 
@@ -1321,9 +1321,9 @@ video_extensions = ["mp4", "mkv", "avi", "mov", "flv", "ts", "webm", "wmv", "m4v
 image_extensions = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff",
                     "arw", "nef", "nrw", "srf", "sr2", "arq"]
 
-# 打开单个媒体文件（拖入文件/发送到/文件菜单「打开媒体文件」）时，对其
+# 打开单个媒体文件（拖入文件/发送到/文件菜单「打开…」选中媒体文件）时，对其
 # 所在目录的递归收集深度：1 = 只收集同级媒体文件（默认，防盘根/超大
-# 目录全盘扫描）；N = 向下 N 层；0 = 不限制（与「打开媒体目录」一致）
+# 目录全盘扫描）；N = 向下 N 层；0 = 不限制（与「打开目录」一致）
 # 【下次打开】：目录收集在打开时执行
 file_open_depth = 1
 

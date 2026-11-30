@@ -259,7 +259,7 @@ fn archive_switch_clears_selection() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 单媒体文件入口（拖入文件/SendTo/命令行/「打开媒体文件」）回归：
+/// 单媒体文件入口（拖入文件/SendTo/命令行/「打开…」选中媒体文件）回归：
 /// 1) open_path 分流：媒体文件 → 打开父目录 + 记 pending_focus（保留磁盘写法）
 /// 2) spawn_open 按 media.file_open_depth（默认 1）收集：只含目标同级条目
 /// 3) apply_open_done 焦点消费：返回目标 entry 下标（ASCII 大小写不敏感——

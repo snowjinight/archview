@@ -496,7 +496,7 @@ pub struct App {
     log_evicted: u64,
     // 启动参数传入的初始打开目标（SendTo「Archview player」/拖到 exe 上），首帧触发一次
     initial_open: Option<PathBuf>,
-    // 单媒体文件入口（拖入/SendTo/命令行/「打开媒体文件」）的跳转目标文件名：
+    // 单媒体文件入口（拖入/SendTo/命令行/「打开…」选中媒体文件）的跳转目标文件名：
     // open_path 分流置位（媒体文件 → 父目录集合），打开完成时 apply_open_done
     // 消费——预切标签页 + 跳转播放该文件；每次 open_path 重置，防旧值残留
     pending_focus: Option<String>,

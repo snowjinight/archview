@@ -3,11 +3,23 @@
 use super::*;
 
 impl App {
-    // ---- 打开压缩包 ----
+    // ---- 打开媒体源 ----
 
+    /// 「文件 → 打开…」：一个对话框承接压缩包/ISO/媒体文件——
+    /// 过滤器 = 压缩包 ∪ 视频 ∪ 图片扩展名（config 驱动，排序去重保证稳定），
+    /// 选中后走 open_path 统一分流（媒体文件 → 所在目录集合并跳转播放，
+    /// 与拖入媒体文件同源；见 open_path）
     pub(super) fn open_dialog(&mut self) {
+        let mut exts: Vec<&str> = ["zip", "7z", "rar", "iso"]
+            .iter()
+            .copied()
+            .chain(self.cfg.media.video_extensions.iter().map(|s| s.as_str()))
+            .chain(self.cfg.media.image_extensions.iter().map(|s| s.as_str()))
+            .collect();
+        exts.sort_unstable();
+        exts.dedup();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Archives", &["zip", "7z", "rar", "iso"])
+            .add_filter("媒体源（压缩包/ISO/媒体文件）", &exts)
             .pick_file()
         else {
             return;
@@ -15,7 +27,7 @@ impl App {
         self.open_path(path);
     }
 
-    /// 打开目录按钮：目录即媒体集合（递归收集图片/视频，跳过压缩包——
+    /// 「文件 → 打开目录…」：目录即媒体集合（递归收集图片/视频，跳过压缩包——
     /// 与拖放/命令行参数同一条规则，doc/架构设计/04_VFS层.md §4.2）。
     /// 空集合提示在打开完成时统一给出（poll_open 的 Done 分支）
     pub(super) fn open_dir_dialog(&mut self) {
@@ -23,29 +35,6 @@ impl App {
             return;
         };
         self.open_path(dir);
-    }
-
-    /// 「文件 → 打开媒体文件…」：选中单个媒体文件 → 打开其所在目录的
-    /// 媒体集合并跳转播放该文件（与拖入媒体文件同一条分流，见 open_path）
-    pub(super) fn open_media_dialog(&mut self) {
-        // 过滤器 = 视频+图片扩展名并集（config 驱动，排序去重保证稳定）
-        let mut exts: Vec<&str> = self
-            .cfg
-            .media
-            .video_extensions
-            .iter()
-            .chain(self.cfg.media.image_extensions.iter())
-            .map(|s| s.as_str())
-            .collect();
-        exts.sort_unstable();
-        exts.dedup();
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("媒体文件", &exts)
-            .pick_file()
-        else {
-            return;
-        };
-        self.open_path(path);
     }
 
     /// 处理本帧拖入的文件（egui dropped_files）：取第一个路径打开——
@@ -103,7 +92,7 @@ impl App {
     }
 
     pub(super) fn open_path(&mut self, path: std::path::PathBuf) {
-        // 单媒体文件入口（拖入文件/SendTo/命令行/「打开媒体文件」）：文件
+        // 单媒体文件入口（拖入文件/SendTo/命令行/「打开…」选中媒体文件）：文件
         // 本身不是打开目标，改为打开其所在目录的媒体集合，并记下目标文件
         // 名（pending_focus，打开完成时消费：预切标签页 + 跳转播放）。
         // 每次打开先清零，防上一次的焦点串到本次

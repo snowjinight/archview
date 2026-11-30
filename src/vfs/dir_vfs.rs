@@ -37,7 +37,7 @@ impl DirVFS {
     ///
     /// `max_depth` = 递归收集深度：1 = 只收集目录直接子文件（单媒体文件
     /// 入口的默认，防盘根/超大目录全盘扫描）；N = 向下 N 层；0 = 不限制
-    /// （「打开媒体目录」入口的默认，与 MAX_DEPTH 栈保险无关）
+    /// （「打开目录」入口的默认，与 MAX_DEPTH 栈保险无关）
     pub fn open<F: Fn(&str) -> bool>(
         root: &Path,
         is_media: F,

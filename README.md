@@ -327,9 +327,9 @@ video_extensions = ["mp4", "mkv", "avi", "mov", "flv", "ts", "webm", "wmv", "m4v
 # 相机 RAW（内嵌预览直读）：Sony ARW 家族 + Nikon NEF 家族
 image_extensions = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff",
                     "arw", "nef", "nrw", "srf", "sr2", "arq"]
-# 打开单个媒体文件（拖入文件/发送到/文件菜单「打开媒体文件」）时，对其
+# 打开单个媒体文件（拖入文件/发送到/文件菜单「打开…」选中媒体文件）时，对其
 # 所在目录的递归收集深度：1 = 只收集同级媒体文件（默认）；N = 向下 N 层；
-# 0 = 不限制（与「打开媒体目录」一致）
+# 0 = 不限制（与「打开目录」一致）
 file_open_depth = 1
 
 [raw]
@@ -433,7 +433,7 @@ prefetch_upstream_max_mb = 512
 | 配置项 | 说明 |
 |---|---|
 | `media.*_extensions` | 视频 / 图片的文件扩展名识别列表（不区分大小写）；图片列表含相机 RAW（`arw` / `nef` 家族，内嵌预览直读） |
-| `media.file_open_depth` | 打开单个媒体文件（拖入 / 发送到 / 文件菜单「打开媒体文件」）时对其所在目录的递归收集深度：`1` = 只收集同级媒体文件（默认，防盘根/超大目录全盘扫描）；`N` = 向下 N 层；`0` = 不限制（与「打开媒体目录」一致） |
+| `media.file_open_depth` | 打开单个媒体文件（拖入 / 发送到 / 文件菜单「打开…」选中媒体文件）时对其所在目录的递归收集深度：`1` = 只收集同级媒体文件（默认，防盘根/超大目录全盘扫描）；`N` = 向下 N 层；`0` = 不限制（与「打开目录」一致） |
 | `raw.demux` | 非标裸数据预设数组（`[[raw.demux]]`）：`match` 文件名通配 + `pixfmt` + 可选 `width`/`height`/`fps`/`bit_shift`；宽高省略或 0 时从文件名内嵌 `WxH` 兜底。内置五条默认（`*.nv12`→nv12、`*.yuv400`→gray、`*.yuv420`→yuv420p、`*.rgb`→rgb24、`*.raw`→bayer_auto16le+bit_shift=4）；config.toml 写任何 `[[raw.demux]]` 即整体替换默认五条。详见「非标裸数据播放」 |
 | `player.hwdec` | 硬件解码（`auto` / `no` / `d3d11va` 等 mpv 取值） |
 | `player.cache_secs` | mpv 缓存秒数，拖回刚看过的片段直接命中缓存，零成本 |

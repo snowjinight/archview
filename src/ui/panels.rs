@@ -60,22 +60,19 @@ impl App {
 
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            // ---- 「文件」菜单：打开压缩包 / 打开媒体目录 / 打开媒体文件 ----
+            // ---- 「文件」菜单：打开文件（压缩包/ISO/媒体文件）/ 打开目录 ----
             // rfd 对话框阻塞 UI 线程，动作在菜单闭包外执行（闭包内只置标志）
             let mut open_file = false;
             let mut open_dir = false;
-            let mut open_media = false;
             ui.menu_button("文件", |ui| {
-                if ui.button("打开压缩包…").clicked() {
+                let b = ui.button("打开…");
+                if b.clicked() {
                     open_file = true;
                     ui.close();
                 }
-                if ui.button("打开媒体目录…").clicked() {
+                b.on_hover_text("压缩包 / ISO 镜像 / 视频或图片文件（媒体文件 → 打开其所在目录集合并跳转播放）");
+                if ui.button("打开目录…").clicked() {
                     open_dir = true;
-                    ui.close();
-                }
-                if ui.button("打开媒体文件…").clicked() {
-                    open_media = true;
                     ui.close();
                 }
             });
@@ -84,9 +81,6 @@ impl App {
             }
             if open_dir {
                 self.open_dir_dialog();
-            }
-            if open_media {
-                self.open_media_dialog();
             }
             // ---- 「缓存」菜单：打开缓存目录 / 清理缓存 ----
             let mut open_cache = false;
