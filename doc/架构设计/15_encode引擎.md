@@ -13,6 +13,7 @@
 ### 15.1 数据通路
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Microsoft YaHei, sans-serif", "fontSize": "14px", "primaryColor": "#dbeafe", "primaryBorderColor": "#3b6ea5", "primaryTextColor": "#1f2937", "lineColor": "#64748b", "secondaryColor": "#dcfce7", "tertiaryColor": "#f1f5f9", "background": "#ffffff", "mainBkg": "#dbeafe", "nodeBorder": "#3b6ea5", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "edgeLabelBackground": "#ffffff", "textColor": "#1f2937", "titleColor": "#1f2937"}}}%%
 flowchart TD
     in["N 个 dump 条目<br/>（壳负责按文件名升序排序过滤，引擎只做校验）"]
     concat["ConcatFile 逻辑拼接（零拷贝）<br/>rawvideo demuxer 只认连续字节流，<br/>read / seek 按字节区间路由到成员 VirtualFile"]

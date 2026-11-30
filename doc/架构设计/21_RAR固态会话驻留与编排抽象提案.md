@@ -10,7 +10,9 @@
 **RAR solid 会话结构**（[rar_vfs.rs](../../src/vfs/rar_vfs.rs)）：
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Microsoft YaHei, sans-serif", "fontSize": "14px", "primaryColor": "#dbeafe", "primaryBorderColor": "#3b6ea5", "primaryTextColor": "#1f2937", "lineColor": "#64748b", "secondaryColor": "#dcfce7", "tertiaryColor": "#f1f5f9", "background": "#ffffff", "mainBkg": "#dbeafe", "nodeBorder": "#3b6ea5", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "edgeLabelBackground": "#ffffff", "textColor": "#1f2937", "titleColor": "#1f2937"}}}%%
 flowchart TD
+
     entry["extract_session（trait 协议入口）"]
     loop["外层 loop（规划轮）"]
     pre["持锁预检：cancel → 报错退出；<br/>targets 空 → alive=false 退出线程"]
@@ -104,6 +106,7 @@ read_header 返回后、skip()/extract_to() 调用前。此刻控制权在 Rust 
 **分流语义**（替换现有 `targets.is_empty() → PassFlow::Done`）：
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Microsoft YaHei, sans-serif", "fontSize": "14px", "primaryColor": "#dbeafe", "primaryBorderColor": "#3b6ea5", "primaryTextColor": "#1f2937", "lineColor": "#64748b", "secondaryColor": "#dcfce7", "tertiaryColor": "#f1f5f9", "background": "#ffffff", "mainBkg": "#dbeafe", "nodeBorder": "#3b6ea5", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "edgeLabelBackground": "#ffffff", "textColor": "#1f2937", "titleColor": "#1f2937"}}}%%
 stateDiagram-v2
     [*] --> EntryBoundary: read_header 返回 Some 后
     EntryBoundary --> Advance: targets 非空（正常推进，现有逻辑不变）

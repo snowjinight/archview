@@ -24,6 +24,7 @@
 ### 12.2 流水线
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Segoe UI, Microsoft YaHei, sans-serif", "fontSize": "14px", "primaryColor": "#dbeafe", "primaryBorderColor": "#3b6ea5", "primaryTextColor": "#1f2937", "lineColor": "#64748b", "secondaryColor": "#dcfce7", "tertiaryColor": "#f1f5f9", "background": "#ffffff", "mainBkg": "#dbeafe", "nodeBorder": "#3b6ea5", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "edgeLabelBackground": "#ffffff", "textColor": "#1f2937", "titleColor": "#1f2937"}}}%%
 flowchart TD
     in["输入（单个包 / 目录递归扫描 / 多个包）"]
     open["逐包打开<br/>复用 VFS 全部格式实现、加密密码候选链路、分卷 RAR"]
