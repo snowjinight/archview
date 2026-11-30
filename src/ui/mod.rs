@@ -19,7 +19,7 @@
 //! rawdec）与基建（vfs/search/config）在 crate 根，按能力命名。
 
 use crate::cache;
-use crate::config::Config;
+use crate::config::{Config, ReloadLevel};
 use crate::imgview::{
     clamp_pan, fit_scale, zoom_pan, ImageService, ImageSource, ImgEvent, ImgKey, ImgView,
     MAX_ZOOM, MIN_ZOOM,
@@ -72,6 +72,10 @@ struct ArchiveState {
     name: String,
     /// 压缩包路径（带密码重开用）
     path: PathBuf,
+    /// 打开入口种类标记（「重开当前媒体源」按来源还原收集语义）：
+    /// Some(文件名) = 单媒体文件入口（path 是其所在目录，重开按
+    /// file_open_depth 收集 + 焦点回落到该文件）；None = 显式目录或压缩包
+    single_media: Option<String>,
     /// 本包密码（内容加密条目解密用；仅存内存，切换包/退出即丢）
     password: Option<String>,
     /// 全部 entry
@@ -496,6 +500,11 @@ pub struct App {
     // open_path 分流置位（媒体文件 → 父目录集合），打开完成时 apply_open_done
     // 消费——预切标签页 + 跳转播放该文件；每次 open_path 重置，防旧值残留
     pending_focus: Option<String>,
+    // 单媒体文件入口标记（与 pending_focus 同源置位但语义分离）：dir_depth
+    // 收集深度判据吃此字段而非 pending_focus——重开当前项时焦点名换成
+    // 当前播放条目，收集深度仍须按入口种类（单媒体=file_open_depth，
+    // 显式目录=不限）还原。gen 失配丢弃路径下残留无害（下次 open 覆盖）
+    pending_single_media: Option<String>,
     // 文件列表多选（Ctrl+点击 toggle / Shift+范围 / Ctrl+A 全选，§15.5）：
     // 全局条目下标集（对 entries 稳定，跨搜索过滤保留），「编码为视频…」
     // 的对象。打开/切换压缩包时清空
@@ -684,6 +693,7 @@ impl App {
             log_evicted: 0,
             initial_open: initial,
             pending_focus: None,
+            pending_single_media: None,
             selected: Default::default(),
             select_anchor: None,
             encode_dialog: None,
@@ -781,6 +791,7 @@ impl App {
             log_evicted: 0,
             initial_open: None,
             pending_focus: None,
+            pending_single_media: None,
             selected: Default::default(),
             select_anchor: None,
             encode_dialog: None,
@@ -1009,7 +1020,7 @@ impl eframe::App for App {
             self.open_path(path);
         }
         probe!("initial_open");
-        // 拖放：压缩包文件拖入窗口即打开
+        // 拖放：媒体源文件拖入窗口即打开
         self.handle_dropped_files(&ctx);
         probe!("dropped");
         // 任务栏驻留图标拖入（WM_DROPFILES 通道）：与窗口拖入同一条分流，

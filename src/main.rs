@@ -39,6 +39,18 @@ mod vfs;
 
 use tracing_subscriber::prelude::*;
 
+/// 日志级别热更句柄：`reload::Layer` 包住启动期 EnvFilter，重载配置时
+/// 热换运行中级别（config.rs 分级热重载 Immediate 档调用）。
+/// Box<dyn Fn> 存 OnceLock——Handle 的订阅者具体类型（Layered 嵌套栈）
+/// 拼不出来，闭包装箱后只剩 Fn 签名。RUST_LOG 仍仅启动期优先
+static SET_LOG_LEVEL: std::sync::OnceLock<Box<dyn Fn(&str) -> bool + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// 热更日志级别（EnvFilter 语法）。非法值回退 warn 并返回 false（调用方提示）
+pub fn set_log_level(spec: &str) -> bool {
+    SET_LOG_LEVEL.get().is_some_and(|f| f(spec))
+}
+
 fn main() -> eframe::Result<()> {
     // ANSI 颜色：tracing 默认无条件输出转义序列，legacy conhost 需先开
     // Virtual Terminal Processing 才能渲染（否则显示 ←[32m 乱码）。
@@ -94,6 +106,10 @@ fn main() -> eframe::Result<()> {
         .or_else(|| Some(cfg.log_level.clone()))
         .and_then(|s| tracing_subscriber::EnvFilter::try_new(&s).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+    // reload::Layer 包住 EnvFilter：new 返回 (Layer, Handle)，订阅器装好后
+    // 句柄存入 SET_LOG_LEVEL，「重载配置」热换运行中级别（log_level 从
+    // 重启档改造为即时档）
+    let (filter_layer, filter_handle) = tracing_subscriber::reload::Layer::new(log_filter);
     // 日志出口（windows 子系统无控制台）：logsink 层（环形缓冲供 F12 面板 +
     // 定时落盘 archview.log）为主出口，纯文本无 ANSI；debug 构建追加 stderr
     // 层（console 子系统，cargo run 终端彩色直显）
@@ -121,7 +137,7 @@ fn main() -> eframe::Result<()> {
         ));
     }));
     let registry = tracing_subscriber::registry()
-        .with(log_filter)
+        .with(filter_layer)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -130,6 +146,19 @@ fn main() -> eframe::Result<()> {
     #[cfg(debug_assertions)]
     let registry = registry.with(tracing_subscriber::fmt::layer());
     registry.init();
+    // 热更句柄入槽（订阅器已 init，reload 必然命中本进程订阅器栈）
+    SET_LOG_LEVEL
+        .set(Box::new(move |spec| {
+            match tracing_subscriber::EnvFilter::try_new(spec) {
+                Ok(f) => filter_handle.reload(f).is_ok(),
+                Err(_) => {
+                    // 非法值回退 warn（启动期语义是回退 info，此处取保守的 warn）
+                    let _ = filter_handle.reload(tracing_subscriber::EnvFilter::new("warn"));
+                    false
+                }
+            }
+        }))
+        .ok();
     tracing::info!(
         "archview v{} 启动，日志文件: {}",
         env!("CARGO_PKG_VERSION"),

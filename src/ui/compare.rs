@@ -335,7 +335,7 @@ impl App {
             return;
         }
         let Some(a) = self.archive.as_ref() else {
-            self.set_notice("未打开压缩包，无法对比显示");
+            self.set_notice("未打开媒体源，无法对比显示");
             return;
         };
         let pos_of = |i: usize| a.view.iter().position(|&v| v == i);
@@ -392,7 +392,7 @@ impl App {
             return;
         }
         let Some(a) = self.archive.as_ref() else {
-            self.set_notice("未打开压缩包，无法对比显示");
+            self.set_notice("未打开媒体源，无法对比显示");
             return;
         };
         let Some(cur) = self.playing else {

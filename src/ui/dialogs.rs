@@ -297,7 +297,7 @@ impl App {
         }
         // 组装期只读借 archive/cfg（错误文案先收集，借束后统一 set_err）
         let assembled: Result<EncodeDialog, String> = (|| {
-            let a = self.archive.as_ref().ok_or("未打开压缩包")?;
+            let a = self.archive.as_ref().ok_or("未打开媒体源")?;
             // ---- 模式与条目集：多选 ≥2 = 精确（自然序）；否则以目标行定位整族 ----
             let (entries_idx, alt): (Vec<usize>, Option<Vec<usize>>) = if self.selected.len() >= 2 {
                 let mut v: Vec<usize> = self.selected.iter().copied().collect();

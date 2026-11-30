@@ -120,10 +120,11 @@ impl App {
                 self.set_notice(format!("已清理缓存 {:.1} MB", freed as f64 / 1048576.0));
                 tracing::info!("手动清理缓存: {:.1} MB", freed as f64 / 1048576.0);
             }
-            // ---- 「配置」菜单：内嵌编辑 / 外部编辑器打开 / 热重载 ----
+            // ---- 「配置」菜单：内嵌编辑 / 外部编辑器打开 / 热重载 / 重开当前项 ----
             let mut edit_config = false;
             let mut open_config = false;
             let mut reload_config = false;
+            let mut reopen_current = false;
             ui.menu_button("配置", |ui| {
                 let edit = ui.button("编辑 config.toml");
                 if edit.clicked() {
@@ -141,8 +142,23 @@ impl App {
                     ui.close();
                 }
                 reload.on_hover_text(
-                    "重读 config.toml 即时生效（扩展名/排序/预取/图片参数/字体/密码等）。\n\
-                     播放中不断流：播放器参数下次播放生效；日志级别与 mpv dll 路径需重启",
+                    "重读 config.toml，按变更项的最高级别生效：\n\
+                     即时项直接生效；播放器参数自动重播当前项；\n\
+                     密码/码页/缓存目录/收集深度对下次打开生效；\n\
+                     mpv dll 路径需重启",
+                );
+                let reopen = ui.add_enabled(
+                    self.archive.is_some(),
+                    egui::Button::new("重开当前媒体源"),
+                );
+                if reopen.clicked() {
+                    reopen_current = true;
+                    ui.close();
+                }
+                reopen.on_hover_text(
+                    "按当前配置重开当前媒体源（单文件/压缩包/ISO/目录）并恢复播放条目：\n\
+                     「下次打开」级配置（密码/码页/缓存目录/收集深度）立即生效；\n\
+                     待写入评级会先自动落盘（与退出保存同链路）",
                 );
             });
             if edit_config {
@@ -153,6 +169,9 @@ impl App {
             }
             if reload_config {
                 self.reload_config();
+            }
+            if reopen_current {
+                self.reopen_current();
             }
             // 快捷键帮助（弹出面板，不占常驻空间；egui 0.36 用 from_toggle_button_response 自管开关）
             let help_btn = ui.button("快捷键 ?");
@@ -505,18 +524,16 @@ impl App {
         }
     }
 
-    /// 「配置 → 重载配置」：重读 config.toml，新值即时生效（不重启）。
-    /// 生效范围：
-    /// - 即时：media 扩展名与 ui.sort_files（重建视图）、codepage（zip 文件名/
-    ///   密码解码）、ui.font_path（重装字体链）、ui.image_cache_count（LRU 容量），
-    ///   以及一切使用点读 self.cfg 的项（预取预算/图片阈值与锐化/幻灯片间隔等）；
-    ///   passwords/codepage 对**下次打开**的压缩包生效（已开包的密码已锁定）
-    /// - 播放中：**自动重载当前播放项**——mpv 选项（vo/hwdec 等）启动期固定，
-    ///   必须销毁播放器重建才全量生效；图片态丢缓存条目后 play 重发 request
-    ///   按新配置重解码。per-file 对比度随 contrast_map 记忆保留（装载点自动对齐）
-    /// - 下次播放：未播放时销毁播放器，下次播放按新配置重建
-    /// - 重启：log_level（tracing 订阅器启动后固定）、cache.dll_dir（dll 启动时
-    ///   动态加载一次）
+    /// 「配置 → 重载配置」：重读 config.toml，按 diff 取最高级别执行动作阶梯
+    /// （Config::reload_diff，分级见 config.rs ReloadLevel）：
+    /// - Immediate（恒做）：使用点现读项 + 组件热更（codepage 全局量/字体链/
+    ///   图片 LRU 容量/IO 线程/log_level 热换 sort_files 兜底补排序在
+    ///   rebuild_view 内失配自愈）
+    /// - NextPlayback：hit 且播放中 → 自动重播当前项（对比态 compare_replay）；
+    ///   未播放仅销毁播放器，下次播放按新配置重建
+    /// - NextOpen：不自动重开——对下次打开生效，提示可用「配置 → 重开当前
+    ///   媒体源」立即应用（passwords/codepage/cache.dir/file_open_depth）
+    /// - Restart：cache.dll_dir 变化仅顶栏提示重启（libmpv LoadLibrary 一次）
     /// 解析失败保留旧配置继续运行（编辑出错不必杀进程），错误显示在顶栏
     pub(super) fn reload_config(&mut self) {
         let new_cfg = match Config::load_or_create() {
@@ -526,6 +543,8 @@ impl App {
                 return;
             }
         };
+        // 先 diff 再替换：分级动作依据旧→新的字段级变化
+        let d = self.cfg.reload_diff(&new_cfg);
         // 全局 codepage：zip 老包文件名解码 + 密码候选编码
         crate::vfs::set_codepage(&new_cfg.codepage);
         // 字体链（ui.font_path 变化）：重装
@@ -535,29 +554,47 @@ impl App {
         self.img.set_orig_budget(new_cfg.image.image_orig_cache_mb);
         // IO 调度预算：整体替换（已在途请求不受影响，超发只在新发牌时收回）
         self.io.reload(&new_cfg.io);
-        // 播放器统一销毁 + 播放中重播当前项（新配置全量生效，replay_current
-        // 与控制栏「重播」按钮共用同一链路）；未播放时销毁后无重放动作。
-        // 对比模式走 compare_replay（原地重建全部栏位并留在对比模式，
-        // 与控制栏 ↺ 同一链路）——replay_current 在对比态是空转路径
-        // （playing=None 早退），旧配置残留在栏位参数里
+        // 日志级别热换（tracing reload::Layer）；非法值回退 warn 并提示
+        let log_ok = crate::set_log_level(&new_cfg.log_level);
         self.cfg = new_cfg;
-        // 扩展名分类 / 排序变化 → 重建列表视图（含行缓存、两类计数）
+        // 扩展名分类 / sort_files 变化 → 重建列表视图（失配兜底补排序在
+        // rebuild_view 内）
         self.rebuild_view();
-        let in_compare = self.compare.is_some();
-        let replayed = self.playing.is_some();
-        if in_compare {
-            self.compare_replay();
-        } else {
-            self.replay_current();
+        // 动作阶梯：NextPlayback 才重播（高级别 diff 已含在 hit 里，低级别
+        // 动作恒做，高级别追加提示）
+        let mut notes: Vec<String> = Vec::new();
+        if d.hit[ReloadLevel::Restart as usize] {
+            notes.push("mpv dll 路径已变更，重启程序生效".into());
         }
-        let note = if in_compare {
-            "；对比栏位已按新配置重载"
-        } else if replayed {
-            "；当前播放项已按新配置重载"
+        if d.hit[ReloadLevel::NextOpen as usize] {
+            notes.push(
+                "密码/码页/缓存目录/收集深度对下次打开生效（可用「配置 → 重开当前媒体源」立即应用）"
+                    .into(),
+            );
+        }
+        if d.hit[ReloadLevel::NextPlayback as usize] {
+            let replayed = self.playing.is_some();
+            if self.compare.is_some() {
+                // 对比模式走 compare_replay（原地重建全部栏位并留在对比模式，
+                // replay_current 在对比态是空转路径：playing=None 早退）
+                self.compare_replay();
+                notes.push("对比栏位已按新配置重载".into());
+            } else {
+                self.replay_current();
+                if replayed {
+                    notes.push("播放参数已对当前项重载".into());
+                }
+            }
+        }
+        if !log_ok {
+            notes.push("日志级别非法，已回退 warn".into());
+        }
+        let note = if notes.is_empty() {
+            "配置已重载".to_string()
         } else {
-            ""
+            format!("配置已重载；{}", notes.join("；"))
         };
-        self.set_notice(format!("配置已重载{note}"));
+        self.set_notice(note.clone());
         tracing::info!("配置已重载（菜单触发）{note}");
     }
 
@@ -623,7 +660,7 @@ impl App {
             )
             .on_hover_text(a.path.display().to_string());
         } else {
-            ui.weak("未打开压缩包或目录");
+            ui.weak("未打开媒体源");
         }
         ui.horizontal(|ui| {
             ui.label("Search:").on_hover_text(
@@ -904,7 +941,7 @@ impl App {
                     ui.weak(if has_archive {
                         "（无匹配媒体文件）"
                     } else {
-                        "打开压缩包或媒体目录后，文件列表显示在这里"
+                        "打开媒体源后，媒体列表显示在这里"
                     });
                     return;
                 }
@@ -1532,7 +1569,7 @@ impl App {
                 "点击左侧列表中的视频/图片开始播放".to_string()
             } else {
                 // 宽度受 put 矩形（400px）约束，文案需保持单行可容纳
-                "先打开压缩包（ZIP / 7Z / RAR）或媒体目录".to_string()
+                "先打开媒体源（ZIP / 7Z / RAR / ISO / 目录 / 视频 / 图片）".to_string()
             };
             ui.put(
                 egui::Rect::from_center_size(video.center(), egui::vec2(400.0, 30.0)),

@@ -133,10 +133,6 @@ pub struct CacheConfig {
     pub dir: String,
     /// 解压缓存总量上限（MB）
     pub max_size_mb: u64,
-    /// 解码块大小（MB）
-    pub chunk_size_mb: u64,
-    /// 解码块 LRU 缓存块数
-    pub chunk_cache_blocks: usize,
     /// 退出程序时自动清空解压缓存
     pub clean_on_exit: bool,
     /// 切换压缩包时自动清理上一个包的解压缓存
@@ -203,8 +199,6 @@ impl Default for CacheConfig {
             dll_dir: "auto".into(),
             dir: "auto".into(),
             max_size_mb: 8192,
-            chunk_size_mb: 4,
-            chunk_cache_blocks: 64,
             clean_on_exit: false,
             clean_on_switch: false,
         }
@@ -965,6 +959,130 @@ impl Default for Config {
     }
 }
 
+/// 配置项热重载级别（动作阶梯，序 = 升级方向，高级覆盖低级）：
+/// 重载时 diff 新旧配置，取所有变化字段的**最高级别**执行对应动作
+/// （src/ui/panels.rs reload_config）。
+/// 分级依据 = 消费时机（doc/架构设计/07_配置文件设计.md「配置菜单与热重载」）：
+/// - Immediate：使用点现读 / 已有热更接口，替换 cfg 即生效
+/// - NextPlayback：播放器创建期消费（PlayerService::new）→ 播放中自动重播
+/// - NextOpen：打开会话期消费（密码探测/目录收集/缓存目录）→ 下次打开生效，
+///   顶栏菜单「重开当前媒体源」可手动立即应用
+/// - Restart：进程生命周期消费一次（libmpv LoadLibrary 仅一次）→ 提示重启
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReloadLevel {
+    /// 即时生效（含重载后做组件热更：字体/图片容量/IO 线程/日志级别）
+    Immediate,
+    /// 下次播放生效：播放中自动重播当前项，未播放则销毁播放器待下次重建
+    NextPlayback,
+    /// 下次打开媒体源生效（压缩包/目录/单媒体集合；已开包的密码/码页/收集
+    /// 范围已锁定）
+    NextOpen,
+    /// 仅重启生效（重载只顶栏提示）
+    Restart,
+}
+
+/// diff 结果：max = 需要执行的动作级别；hit[i] = 该级别是否有字段变化
+/// （notice 分段提示用：混档变化时各档提示都要出）
+#[derive(Debug, Clone, Copy)]
+pub struct ReloadDiff {
+    pub max: ReloadLevel,
+    /// 按 ReloadLevel 序（Immediate/NextPlayback/NextOpen/Restart）标记
+    pub hit: [bool; 4],
+}
+
+impl ReloadDiff {
+    fn none() -> Self {
+        Self {
+            max: ReloadLevel::Immediate,
+            hit: [false; 4],
+        }
+    }
+    fn bump(&mut self, l: ReloadLevel) {
+        self.hit[l as usize] = true;
+        if l > self.max {
+            self.max = l;
+        }
+    }
+}
+
+impl Config {
+    /// 逐字段比较新旧配置，输出分级 diff（分级热重载的判定核心）。
+    /// 纯 Immediate 节整节比较；混档节（cache/player/media/顶层）字段级比较。
+    /// 分级标注约定：DEFAULT_TOML 各键注释与 doc/架构设计/07 同步维护
+    pub fn reload_diff(&self, new: &Self) -> ReloadDiff {
+        let mut d = ReloadDiff::none();
+        // ---- 顶层（混档）----
+        if self.codepage != new.codepage || self.passwords != new.passwords {
+            // 已开包的码页解码/密码探测在打开时锁定，只能对下次打开生效
+            d.bump(ReloadLevel::NextOpen);
+        }
+        if self.log_level != new.log_level {
+            // tracing reload::Layer 热更（main.rs set_log_level），非法值回退 warn
+            d.bump(ReloadLevel::Immediate);
+        }
+        // ---- [cache]（混档）----
+        let c = &self.cache;
+        let n = &new.cache;
+        if c.dll_dir != n.dll_dir {
+            // libmpv LoadLibrary 进程内仅一次，无法换载
+            d.bump(ReloadLevel::Restart);
+        }
+        if c.dir != n.dir {
+            // 解压会话在打开时绑定缓存目录（dest_path 按会话目录落盘）
+            d.bump(ReloadLevel::NextOpen);
+        }
+        if c.max_size_mb != n.max_size_mb
+            || c.clean_on_exit != n.clean_on_exit
+            || c.clean_on_switch != n.clean_on_switch
+        {
+            // 驱逐/清理时机均为使用点现读
+            d.bump(ReloadLevel::Immediate);
+        }
+        // ---- [media]（混档）----
+        if self.media.video_extensions != new.media.video_extensions
+            || self.media.image_extensions != new.media.image_extensions
+        {
+            // rebuild_view 按扩展名重分类
+            d.bump(ReloadLevel::Immediate);
+        }
+        if self.media.file_open_depth != new.media.file_open_depth {
+            // 单媒体入口目录收集在打开时执行
+            d.bump(ReloadLevel::NextOpen);
+        }
+        // ---- [player]（混档）----
+        if self.player.volume != new.player.volume || self.player.muted != new.player.muted {
+            // set_volume/set_muted 播放中热下发
+            d.bump(ReloadLevel::Immediate);
+        }
+        if self.player.hwdec != new.player.hwdec
+            || self.player.cache_secs != new.player.cache_secs
+            || self.player.demuxer_max_mb != new.player.demuxer_max_mb
+            || self.player.demuxer_probesize != new.player.demuxer_probesize
+            || self.player.demuxer_analyzeduration != new.player.demuxer_analyzeduration
+            || self.player.mpv_log_level != new.player.mpv_log_level
+        {
+            // mpv 启动期选项，PlayerService::new 时消费
+            d.bump(ReloadLevel::NextPlayback);
+        }
+        // ---- [raw]：可见性走 rebuild_view 即时，但播放参数（pixfmt/宽高/fps）
+        // 每次 play 现读——归 a 保证播放中 raw 调参即改即看（重播生效）
+        if self.raw != new.raw {
+            d.bump(ReloadLevel::NextPlayback);
+        }
+        // ---- 纯即时节：整节比较（使用点现读 / 已有热更接口）----
+        if self.io != new.io
+            || self.image != new.image
+            || self.ui != new.ui
+            || self.extract != new.extract
+            || self.vartidy != new.vartidy
+            || self.encode != new.encode
+        {
+            d.bump(ReloadLevel::Immediate);
+        }
+        d
+    }
+}
+
 impl Config {
     /// 候选位置：exe 同目录 → 当前工作目录（开发时 cargo run 的 cwd 为项目根）
     fn config_candidates() -> Vec<PathBuf> {
@@ -1143,8 +1261,11 @@ const DEFAULT_TOML: &str = r#"
 #   * 字符串一律用双引号；含 # 、空格等特殊字符的值（尤其密码）更必须双引号
 #   * 路径推荐正斜杠 "D:/dir"；反斜杠必须双写 "D:\\dir"（TOML 转义）
 #   * "auto" 表示自动探测；相对路径相对启动时工作目录，建议绝对路径
-#   * 生效时机标记：【重启生效】= 顶栏「重载配置」对此项无效，须重启程序；
-#     【下次播放】= 重载后在下一次播放时应用（播放中不断流）；
+#   * 生效时机标记（顶栏「重载配置」按变更项的最高级别执行对应动作）：
+#     【重启生效】= 重载对此项无效，须重启程序；
+#     【下次打开】= 对下次打开的媒体源生效（可用「配置 → 重开当前媒体源」
+#       手动立即应用到当前已开项）；
+#     【下次播放】= 播放中自动重播当前项生效，未播放则下次播放时应用；
 #     未标记 = 重载配置即时生效
 # =============================================================
 
@@ -1164,28 +1285,23 @@ passwords = []
 # 主程序日志级别：error / warn / info / debug / trace。
 # 也支持按模块指令（EnvFilter 语法）只开某模块的诊断日志，如帧节奏探针：
 #   log_level = "info,archview::ui::panels=debug"
-# RUST_LOG 环境变量优先生效
-# 【重启生效】：日志订阅器启动时创建后固定，重载配置不改变运行中级别
+# RUST_LOG 环境变量优先（仅启动期），重载配置热更运行中级别
 log_level = "info"
 
 # ============ 解压缓存（目录 / 容量 / 清理） ============
 [cache]
 
 # libmpv-2.dll 搜索目录；"auto" = exe 同目录
+# 【重启生效】：dll 进程内加载一次，无法换载
 dll_dir = "auto"
 
 # 7Z/RAR 解压缓存目录；"auto" = %TEMP%\archview_cache
 # 可指向 RAM Disk 提速（见 README「RAM Disk 缓存」）；目录不存在会自动创建
+# 【下次打开】：解压会话在打开时绑定缓存目录
 dir = "auto"
 
 # 缓存总量上限（MB），超出按 LRU（最久未访问）驱逐
 max_size_mb = 8192
-
-# 解码块大小（MB）
-chunk_size_mb = 4
-
-# 解码块 LRU 缓存块数
-chunk_cache_blocks = 64
 
 # 退出程序时自动清空解压缓存
 clean_on_exit = false
@@ -1208,6 +1324,7 @@ image_extensions = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff",
 # 打开单个媒体文件（拖入文件/发送到/文件菜单「打开媒体文件」）时，对其
 # 所在目录的递归收集深度：1 = 只收集同级媒体文件（默认，防盘根/超大
 # 目录全盘扫描）；N = 向下 N 层；0 = 不限制（与「打开媒体目录」一致）
+# 【下次打开】：目录收集在打开时执行
 file_open_depth = 1
 
 # ============ IO 调度（代理读线程池） ============
@@ -1231,6 +1348,8 @@ io_parallel_max_num = 1
 # 兜底（如 fpga_in_s0_1920x1080_00_1.raw → 1920x1080；文件名无分辨率
 # 且预设宽高为 0 时报错）。内置五条默认预设如下（可改可删；已有自定义
 # 预设的老配置不会被自动合并，需要时手动复制）：
+# 重载配置：可见性即时重建列表；播放参数（pixfmt/宽高/fps）对重播后
+# 的装载生效（播放中自动重播当前项）
 
 # NV12 8bit 半平面 dump
 [[raw.demux]]
@@ -1276,32 +1395,39 @@ bit_shift = 4
 [player]
 
 # 硬件解码："auto" / "no" / "d3d11va" 等 mpv 取值
+# 【下次播放】：mpv 启动期选项，重载后播放中自动重播当前项生效
 hwdec = "auto"
 
 # mpv 缓存秒数（拖回刚看过的片段直接命中缓存，零成本）
+# 【下次播放】
 cache_secs = 30
 
 # mpv demuxer 最大缓存（MB）
+# 【下次播放】
 demuxer_max_mb = 512
 
 # demux 探测字节预算（打开阶段识别容器格式的读取上限）。
 # 压缩包内流=逐字节解压，预算直接换算成打开耗时，调小即提速；
 # "auto" = mpv 原生默认（≈5MB）；过小可能识别不了冷门容器
+# 【下次播放】
 demuxer_probesize = "2MiB"
 
 # demux 探测时长预算（秒，确定各流参数的分析上限）。
 # "auto" = mpv 原生默认（≈5s）；过小可能漏识别延迟出现的音轨/字幕流
+# 【下次播放】
 demuxer_analyzeduration = "1"
 
-# 初始音量（0-100）
+# 初始音量（0-100）：播放中可热调（控制栏/M 键），重载即时生效
 volume = 100
 
-# 静音（重启保持；未播放时也可预先设置，播放器创建时生效）
+# 静音（重启保持；未播放时也可预先设置，播放器创建时生效）：
+# 播放中可热调，重载即时生效
 muted = false
 
 # mpv 内部日志级别（no/fatal/error/warn/info/status/v/debug/trace）。
 # 诊断 mpv 内部行为（demux 探测/hwdec/解码链路）时临时设 "v"——
 # 量极大，转发到主程序日志；平时保持 "no"
+# 【下次播放】：mpv 启动期选项，重载后播放中自动重播当前项生效
 mpv_log_level = "no"
 
 # ============ 界面 ============
@@ -1613,6 +1739,67 @@ mod tests {
         let text = toml::to_string_pretty(&Config::default()).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, Config::default());
+    }
+
+    /// 分级热重载 diff：单字段变更断言级别（每档抽样），混档变化取最高级
+    #[test]
+    fn reload_diff_levels() {
+        let base = Config::default();
+        let mut c = base.clone();
+        // 无变化 = Immediate 且无命中
+        let d = base.reload_diff(&c);
+        assert_eq!(d.max, ReloadLevel::Immediate);
+        assert!(!d.hit.iter().any(|&h| h));
+        // Immediate：ui 节 / player.volume / log_level
+        c.ui.slideshow_secs = 99.0;
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::Immediate);
+        let mut c = base.clone();
+        c.player.volume = 88;
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::Immediate);
+        let mut c = base.clone();
+        c.log_level = "debug".into();
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::Immediate);
+        // NextPlayback：player.hwdec / raw.demux
+        let mut c = base.clone();
+        c.player.hwdec = "no".into();
+        let d = base.reload_diff(&c);
+        assert_eq!(d.max, ReloadLevel::NextPlayback);
+        assert!(d.hit[ReloadLevel::NextPlayback as usize]);
+        let mut c = base.clone();
+        c.raw.demux[0].pixfmt = "rgb24".into();
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::NextPlayback);
+        // NextOpen：codepage / passwords / file_open_depth / cache.dir
+        let mut c = base.clone();
+        c.codepage = "big5".into();
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::NextOpen);
+        let mut c = base.clone();
+        c.passwords = vec!["p".into()];
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::NextOpen);
+        let mut c = base.clone();
+        c.media.file_open_depth = 2;
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::NextOpen);
+        let mut c = base.clone();
+        c.cache.dir = "D:/cache".into();
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::NextOpen);
+        // Restart：cache.dll_dir
+        let mut c = base.clone();
+        c.cache.dll_dir = "D:/dll".into();
+        let d = base.reload_diff(&c);
+        assert_eq!(d.max, ReloadLevel::Restart);
+        assert!(d.hit[ReloadLevel::Restart as usize]);
+        // 混档取最高：hwdec(a) + codepage(b) → NextOpen，两级 hit 置位
+        let mut c = base.clone();
+        c.player.hwdec = "no".into();
+        c.codepage = "big5".into();
+        let d = base.reload_diff(&c);
+        assert_eq!(d.max, ReloadLevel::NextOpen);
+        assert!(d.hit[ReloadLevel::NextPlayback as usize]);
+        assert!(d.hit[ReloadLevel::NextOpen as usize]);
+        // 混档取最高：codepage(b) + dll_dir(c) → Restart
+        let mut c = base.clone();
+        c.codepage = "big5".into();
+        c.cache.dll_dir = "D:/dll".into();
+        assert_eq!(base.reload_diff(&c).max, ReloadLevel::Restart);
     }
 
     /// UI 重绘频率三键：自定义值可解析；pacing_ms 越界钳制 5~240fps

@@ -63,19 +63,63 @@ impl App {
         }
     }
 
+    /// 「配置 → 重开当前媒体源」：按当前配置重开当前媒体源（单文件入口/
+    /// 压缩包/ISO/目录）并恢复重开前的播放条目。b 级配置（passwords/
+    /// codepage/cache.dir/file_open_depth）在打开会话期消费——重开是它们
+    /// 立即生效的唯一途径。重开前先自动落盘待写入评级（start_rating_sync，
+    /// 与 Ctrl+S/退出保存同链路，drain 全局 rating_dirty 后台写，不阻塞
+    /// 重开）；会话选择标记/滚动位置随旧 ArchiveState 丢弃（重开的固有代价，
+    /// 不再 hover 提醒）。恢复播放按入口种类分流（压缩包不吃 pending_focus
+    /// 是既有不变量，防焦点未消费被压缩包打开覆盖的竞态串播）：
+    /// - 目录/单媒体集合：pending_focus 焦点通道（apply_open_done 预切标签页
+    ///   + 跳转播放）；焦点名 = 当前播放条目，无播放则回落单媒体原始目标
+    /// - 压缩包：retry_play 通道（与密码重试同源）；同包重开 entries 物理
+    ///   序不变，idx 稳定
+    pub(super) fn reopen_current(&mut self) {
+        let Some(a) = &self.archive else { return };
+        let path = a.path.clone();
+        let single_media = a.single_media.clone();
+        let cur = self
+            .playing
+            .and_then(|i| a.entries.get(i).map(|e| (i, e.clone())));
+        // 会话密码记忆：本会话输过密码的包重开免弹框
+        let pw = self.pw_memory.get(&path).cloned();
+        // 评级自动落盘：星级待写项在旧 ArchiveState 被丢弃前先入写队列
+        //（后台线程写文件，不阻塞重开；写失败由 poll_rating_sync 汇总提示）
+        self.start_rating_sync(false);
+        tracing::info!("重开当前媒体源: {}", path.display());
+        if path.is_dir() {
+            // 未播放且无单媒体目标 → 保持 None（不塞空焦点）。
+            // pending_single_media 显式按入口种类重置（防 gen 失配残留值
+            // 污染本次深度判定）：单媒体集合还原 Some，显式目录 = None
+            self.pending_focus = cur.map(|(_, e)| e.name.clone()).or_else(|| single_media.clone());
+            self.pending_single_media = single_media;
+            self.open_path_pw(path, pw.as_deref());
+        } else {
+            // 压缩包无目录收集概念，标记恒 None
+            self.pending_single_media = None;
+            self.spawn_open(path, pw, cur);
+        }
+    }
+
     pub(super) fn open_path(&mut self, path: std::path::PathBuf) {
         // 单媒体文件入口（拖入文件/SendTo/命令行/「打开媒体文件」）：文件
         // 本身不是打开目标，改为打开其所在目录的媒体集合，并记下目标文件
         // 名（pending_focus，打开完成时消费：预切标签页 + 跳转播放）。
         // 每次打开先清零，防上一次的焦点串到本次
         self.pending_focus = None;
+        self.pending_single_media = None;
         let path = if path.is_file() {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if self.cfg.is_video_ext(&name) || self.cfg.is_image_ext(&name) {
-                self.pending_focus = Some(name);
+                // pending_single_media 与 pending_focus 同值置位但语义分离：
+                // 前者定收集深度（ArchiveState.single_media，重开还原用），
+                // 后者是跳转目标（打开完成后可被重开逻辑换成当前播放条目）
+                self.pending_focus = Some(name.clone());
+                self.pending_single_media = Some(name);
                 match path.parent() {
                     Some(p) => p.to_path_buf(),
                     None => path,
@@ -131,10 +175,12 @@ impl App {
         // 自然序 ∨ ui.sort_files）；布尔拷贝避免 cfg_t 被 is_media 闭包 move
         let sort_files = self.cfg.ui.sort_files;
         let is_media = move |name: &str| cfg_t.is_video_ext(name) || cfg_t.is_image_ext(name);
-        // 单媒体文件入口（pending_focus 置位）对所在目录的收集深度取配置
-        // （默认 1 = 只收集目标文件同级，防盘根/超大目录全盘扫描）；
-        // 显式打开目录不限深（与既有递归行为一致）
-        let dir_depth = if self.pending_focus.is_some() {
+        // 单媒体文件入口（pending_single_media 置位）对所在目录的收集深度取
+        // 配置（默认 1 = 只收集目标文件同级，防盘根/超大目录全盘扫描）；
+        // 显式打开目录不限深（与既有递归行为一致）。判据吃 single_media
+        // 标记而非 pending_focus：重开当前项时焦点名会换成当前播放条目，
+        // 深度必须仍按入口种类还原（显式目录 + 焦点 ≠ 收窄收集范围）
+        let dir_depth = if self.pending_single_media.is_some() {
             self.cfg.media.file_open_depth
         } else {
             0
@@ -372,6 +418,9 @@ impl App {
             }
         }
         let stream = vfs.access_mode() == AccessMode::FastSeek;
+        // 单媒体入口标记落进 ArchiveState（重开当前项按来源还原收集语义）；
+        // 显式目录/压缩包为 None。取走即清，防残留串到无关打开
+        let single_media = self.pending_single_media.take();
         // 密码记忆：探测锁定密码的包记入会话表（切回来不用重探）
         if let Some(pw) = &pw {
             self.pw_memory.insert(path.clone(), pw.clone());
@@ -391,6 +440,7 @@ impl App {
             id,
             name,
             path: path.clone(),
+            single_media,
             password: pw.clone(),
             entries,
             view: Vec::new(),

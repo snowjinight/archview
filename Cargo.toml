@@ -21,7 +21,8 @@ toml = "0.9"
 # （toml 0.9 序列化只产生裸 TOML，会抹掉注释）
 toml_edit = "0.23"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# registry + reload（log_level 重载热更：运行时热换 EnvFilter）
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 sevenz-rust = { version = "0.6.1", features = ["aes256"] }
 unrar = "0.5.8"
 encoding_rs = "0.8"

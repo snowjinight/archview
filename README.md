@@ -275,9 +275,6 @@ dll_dir = "auto"
 dir = "auto"
 # 缓存总量上限（MB），超出按 LRU（最久未访问）驱逐
 max_size_mb = 8192
-# 解码块大小（MB）与解码块 LRU 缓存块数（ZIP 流式播放的内存占用）
-chunk_size_mb = 4
-chunk_cache_blocks = 64
 # 退出程序时自动清空解压缓存
 clean_on_exit = false
 # 切换压缩包时自动清理上一个包的解压缓存（false = 保留以便切回命中）
@@ -289,8 +286,6 @@ clean_on_switch = false
 | `cache.dll_dir` | libmpv-2.dll 搜索目录，`auto` = exe 同目录 |
 | `cache.dir` | 7Z/RAR 解压缓存目录，`auto` = `%TEMP%\archview_cache`；可指向 RAM Disk 提速（见下方"RAM Disk 缓存"）；目录不存在会自动创建 |
 | `cache.max_size_mb` | 缓存总量上限（MB），超出按 LRU（最久未访问）驱逐 |
-| `cache.chunk_size_mb` | ZIP 流式播放的解码块大小（MB） |
-| `cache.chunk_cache_blocks` | 解码块 LRU 缓存块数；ZIP 流式播放的内存占用 ≈ 两者乘积（默认 4 × 64 = 256MB） |
 | `cache.clean_on_exit` | 退出程序时自动清空解压缓存（默认 false） |
 | `cache.clean_on_switch` | 切换压缩包时是否清理上一个包的缓存（默认 false，保留以便切回时命中） |
 
