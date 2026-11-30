@@ -9,18 +9,26 @@
 
 **RAR solid 会话结构**（[rar_vfs.rs](../../src/vfs/rar_vfs.rs)）：
 
-```
-extract_session（trait 协议入口）
- └─ 外层 loop（规划轮）
-     ├─ 持锁预检：cancel → 报错退出；targets 空 → alive=false 退出线程
-     ├─ 候选循环（密码/编码）× Restart 循环（focus 回跳，上限 64）
-     │    └─ session_pass：打开 unrar Open → 顺序 read_header 遍历
-     │         ├─ 每条目持锁快照：目标？上游漂移（focus < cur 且 focus 仍待解）？
-     │         ├─ 非目标 → skip（solid 真解码）+ skip_note 刷新 + 分段进度
-     │         ├─ 目标 → extract_to(tmp) + rename + file_done（幂等）
-     │         ├─ targets 空 → PassFlow::Done 提前收工（★无驻留，Open 随之销毁）
-     │         └─ 遍历尽 → PassFlow::Done
-     └─ 无进展保险：连续两轮零落地且 targets 非空 → 报错
+```mermaid
+flowchart TD
+    entry["extract_session（trait 协议入口）"]
+    loop["外层 loop（规划轮）"]
+    pre["持锁预检：cancel → 报错退出；<br/>targets 空 → alive=false 退出线程"]
+    cand["候选循环（密码 / 编码）× Restart 循环（focus 回跳，上限 64）"]
+    pass["session_pass：打开 unrar Open → 顺序 read_header 遍历"]
+    snap["每条目持锁快照：<br/>目标？上游漂移（focus &lt; cur 且 focus 仍待解）？"]
+    skip["非目标 → skip（solid 真解码）<br/>+ skip_note 刷新 + 分段进度"]
+    hit["目标 → extract_to(tmp) + rename + file_done（幂等）"]
+    done1["targets 空 → PassFlow::Done 提前收工<br/>（★无驻留，Open 随之销毁）"]
+    done2["遍历尽 → PassFlow::Done"]
+    guard["无进展保险：连续两轮零落地且 targets 非空 → 报错"]
+
+    entry --> loop --> pre --> cand --> pass --> snap
+    snap -->|"非目标"| skip --> pass
+    snap -->|"目标"| hit --> pass
+    snap -->|"targets 空"| done1 --> loop
+    pass -->|"遍历尽"| done2 --> loop
+    loop --> guard
 ```
 
 关键点：`session_pass` 里 `targets.is_empty()` 即返回 `PassFlow::Done`
@@ -95,22 +103,30 @@ read_header 返回后、skip()/extract_to() 调用前。此刻控制权在 Rust 
 
 **分流语义**（替换现有 `targets.is_empty() → PassFlow::Done`）：
 
-```
-条目边界（read_header 返回 Some 后）：
-  targets 非空 → 正常推进（现有逻辑不变）
-  targets 空   → 驻留分流：
-    ├─ 持有 Open，进入睡眠循环（短锁周期性检查 targets/cancel；
-    │   醒来重读纪律：禁止沿用睡眠前快照决策）
-    ├─ 唤醒后 resume=true + 重算 phase_totals 骨架（复用 pass 开工代码）
-    ├─ 新批全部在当前遍历位置上游 → PassFlow::Restart（回跳重启，
-    │   前缀重解不可避免）；驻留先落盘不白费（幂等跳过）
-    └─ 新批有下游目标（含 min(targets) ≥ cur）→ 继续当前遍历
-        （零前缀重解，相当于 7z 唤醒续解）
+```mermaid
+stateDiagram-v2
+    [*] --> EntryBoundary: read_header 返回 Some 后
+    EntryBoundary --> Advance: targets 非空（正常推进，现有逻辑不变）
+    EntryBoundary --> Park: targets 空 → 驻留分流
 
-遍历尽（read_header 返回 None）且 targets 空：
-  → 同样进入驻留睡眠（但唤醒后必然 Restart——游标已耗尽）
-  → 或直接按现有外层语义退出线程（二选一，Phase B 实测资源占用后定，
-    倾向前者以保住"尾部点击下游"的场景）
+    Park --> Park: 短锁周期性检查 targets / cancel
+    Park --> WakeArm: 新批写入（醒来重读新鲜 targets，禁止沿用睡眠前快照）
+    Park --> [*]: cancel（唯一硬退出）
+
+    WakeArm: resume=true + 重算 phase_totals 骨架（复用 pass 开工代码）
+    WakeArm --> Restart: min(targets) 小于 cur（新批全部在上游）
+    WakeArm --> Continue: min(targets) 不小于 cur（有下游目标）
+
+    Restart: PassFlow::Restart 回外层回跳，前缀重解不可避免；驻留先落盘不白费（幂等跳过）
+    Continue: 继续当前遍历，零前缀重解（相当于 7z 唤醒续解）
+    Continue --> Advance
+    Advance --> EntryBoundary: 下一条目
+
+    note right of Park
+        遍历尽（read_header 返回 None）且 targets 空：
+        包尾不驻留正常退出（解码流已耗尽，驻留无收益），
+        下次点击重新 spawn 线程（Phase B 定案）
+    end note
 ```
 
 **外层 `extract_session` 改造**：预检判空不再退出线程（改为让 pass 内
@@ -189,8 +205,8 @@ file_done、无进展保险、驻留睡眠循环、wake_skeleton 重发。差异
   **复评结论：不升级方案 A（trait）**——收编后 loop 骨架仍非镜像（7z
   folder 解码序 + 回调内分流 vs RAR 候选×Restart 双层循环），trait 四钩子
   会被两边少数服从多数地拉扯，自由函数已覆盖全部可命名共性，YAGNI。
-- **Phase D — 文档与状态同步**（进行中）：本节状态已改"已实施"；
+- **Phase D — 文档与状态同步** ✅：本节状态已改"已实施"；
   §11.4 补 RAR 驻留描述、落地开发 01/04 叙事与排查、README 推荐阅读
-  路径补 RAR 待续。
+  路径补 RAR 驻留条目。
 
 依赖顺序 A → B → C → D，B 可独立发版（C 纯重构不改行为）。

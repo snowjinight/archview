@@ -12,18 +12,18 @@
 
 ### 15.1 数据通路
 
-```
-N 个 dump 条目（壳负责按文件名升序排序过滤，引擎只做校验）
-  → ConcatFile 逻辑拼接（零拷贝：rawvideo demuxer 只认连续字节流，
-    read/seek 按字节区间路由到成员 VirtualFile）
-  → zcat://<id> stream_cb 协议（zvf:// 姊妹协议：read/seek/size/close
-    四回调直接复用 player/stream_cb，仅 open_cb 为本模块专属）
-  → headless mpv（vo=null，与 GUI 播放的 render API 链路完全无关）
-     · demuxer 选项走 loadfile 第四参数（与播放链路同构，13.6 同口径）：
-       demuxer=rawvideo,demuxer-rawvideo-w/h/mp-format/fps
-     · 编码选项走全局选项（mpv_initialize 前下发）：o=<输出> ovc=<编码器>
-       ovcopts=<参数>（+ mp4 系 ofopts=use_editlist=0，见 15.2）
-  → END_FILE(EOF) = 编码完成 → 回读自校验
+```mermaid
+flowchart TD
+    in["N 个 dump 条目<br/>（壳负责按文件名升序排序过滤，引擎只做校验）"]
+    concat["ConcatFile 逻辑拼接（零拷贝）<br/>rawvideo demuxer 只认连续字节流，<br/>read / seek 按字节区间路由到成员 VirtualFile"]
+    zcat["zcat://&lt;id&gt; stream_cb 协议<br/>zvf:// 姊妹协议：read / seek / size / close<br/>四回调直接复用 player/stream_cb，仅 open_cb 为本模块专属"]
+    mpv["headless mpv（vo=null，与 GUI 播放的 render API 链路完全无关）"]
+    demux["demuxer 选项走 loadfile 第四参数<br/>（与播放链路同构，13.6 同口径）：<br/>demuxer=rawvideo, demuxer-rawvideo-w/h/mp-format/fps"]
+    enc["编码选项走全局选项（mpv_initialize 前下发）：<br/>o=&lt;输出&gt; ovc=&lt;编码器&gt; ovcopts=&lt;参数&gt;<br/>（+ mp4 系 ofopts=use_editlist=0，见 15.2）"]
+    done["END_FILE(EOF) = 编码完成 → 回读自校验"]
+
+    in --> concat --> zcat --> mpv
+    mpv --> demux --> enc --> done
 ```
 
 引擎对外仅一个入口 `encode_raw_sequence`（阻塞直至完成/失败/取消），格式参数

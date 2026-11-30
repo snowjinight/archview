@@ -11,10 +11,12 @@ mod cache;
 // release 直接不分配控制台）
 mod config;
 mod console;
-// encode 引擎（dump 序列→视频）+ CLI 壳：UI 壳尚未接入（多选/右键/确认窗）
+// encode 引擎（dump 序列→视频）+ CLI 壳；UI 壳（多选/右键/确认窗/后台进度）
+// 在 ui/ 内接入，三壳共用 encode::mod（doc/架构设计/15_encode引擎.md §15.5）
 mod encode;
 mod imgview;
-// 统一 IO 发牌调度层：解码/预取/评级让路规则（doc/架构设计/17_IO调度层.md）
+// 统一 IO 代理读调度层：优先级队列 + 读线程池（解码 > 预取 > 评级，
+// doc/架构设计/19_IO代理读重构.md；17 号为历史发牌模型档案）
 mod iosched;
 // 日志管线：内存环形缓冲（F12 面板）+ 后台线程定时落盘 archview.log
 mod logsink;

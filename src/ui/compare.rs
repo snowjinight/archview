@@ -529,8 +529,10 @@ impl App {
             // 预取候选：窗口前/后各 1 张合格静态图（滑动 Incoming 恒在
             // 其中）。深度 1 = "栏数+1"语义：稳态翻页延迟由就绪闸门 + 解码
             // 耗时吸收，不为连续快翻预驻一整组纹理。候选一律只记键不立即
-            // 发起——窗口栏全部就绪后由 compare_tick 统一补发（含流式），
-            // 预取流的随机读不与正在等待的窗口栏交错（窗口优先、预取让路）
+            // 发起——由 compare_tick 以 Prefetch 类提交调度器，窗口栏为
+            // Decode 类，读线程按 Decode > Prefetch 队列序取任务：被解码
+            // 占住的读让预取自然排队、读毕即消费（窗口优先由优先级涌现，
+            // 设计 §19；旧版手工 window_busy 闸门已随之删除）
             let mut cands: Vec<(ImgKey, ImageSource, String, u64)> = Vec::new();
             if let Some(a) = self.archive.as_ref() {
                 let pf = s

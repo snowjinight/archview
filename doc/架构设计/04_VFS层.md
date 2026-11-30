@@ -4,18 +4,29 @@
 
 ```rust
 /// 统一全部数据源（zip / 7z / RAR / 目录 / ISO 镜像 / 单文件）的读取接口
-trait ArchiveVFS {
-    fn open(path: &Path, password: Option<&str>) -> Result<Self>;
-    /// 递归列出所有 entry（扁平 + 路径信息）
+/// （注册进全局注册表，跨线程共享；`open(path, password)` 是各实现的关联函数，不在 trait 内）
+pub trait ArchiveVFS: Send + Sync {
+    /// 递归列出所有 entry（扁平 + 路径信息）；`list_with_progress` 带打开期进度（ZipVFS 覆写为真实百分比）
     fn list(&self) -> Vec<VirtualEntry>;
-    /// 打开单个文件，返回可读可 seek 的虚拟文件
-    fn open_entry(&self, entry: &VirtualEntry) -> Result<Box<dyn VirtualFile>>;
+    fn list_with_progress(&self, progress: &dyn Fn(Option<f32>, &str)) -> Vec<VirtualEntry>;
+    /// 打开单个文件，返回可读可 seek 的虚拟文件（仅 FastSeek 格式支持）
+    fn open_entry(&self, entry: &VirtualEntry) -> Result<Box<dyn VirtualFile>, VfsError>;
     /// 决定播放策略的关键能力声明（三档分级判据见 §2.3）
     fn access_mode(&self) -> AccessMode; // FastSeek | SingleFile(单文件按需) | Solid(需缓存回退)
+    /// 单文件解压（慢路径）；批量解压 extract_batch（整批快照，VarTidy 用）；
+    /// 持久解码会话 extract_session（动态目标集，播放侧用，§11.4）——三者签名见 vfs/mod.rs，
+    /// 后两者默认实现分别为"逐条 extract_entry"与"快照 + extract_batch 循环"
+    fn extract_entry(/* entry, dest, cancel, progress */) -> Result<(), VfsError>;
+    fn extract_batch(/* targets, cancel, progress, file_done */) -> Result<(), VfsError>;
+    fn extract_session(/* session: &SharedSession, cancel, progress, file_done */) -> Result<(), VfsError>;
+    /// 定位该条目时顺序解压流的起点（上游预取免费区 `[start, entry_idx)`；None = 不适用）
+    fn locate_start(&self, entry_idx: usize) -> Option<usize>;
+    /// 打开阶段密码探测：校验密码能否解密指定条目（§12.5）
+    fn verify_password(&self, entry: &VirtualEntry, password: Option<&str>) -> Result<(), VfsError>;
 }
 
-/// mpv stream_cb 回调直接对接此 trait；图片查看器同样消费此 trait
-trait VirtualFile: Read + Seek {
+/// mpv stream_cb 回调直接对接此 trait；图片查看器 / raw 软解 / encode 同样消费此 trait
+pub trait VirtualFile: Read + Seek {
     fn size(&self) -> u64;
 }
 ```
