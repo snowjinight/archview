@@ -546,6 +546,8 @@ impl App {
         // 图片 LRU 容量：收缩在下次推入时生效
         self.img.set_cap(new_cfg.image.image_cache_count.max(1));
         self.img.set_orig_budget(new_cfg.image.image_orig_cache_mb);
+        // ISP 参数（resize 开关）：下次解码生效；增强算法变更由重放当前项重解
+        self.img.set_isp(new_cfg.isp.clone());
         // IO 调度预算：整体替换（已在途请求不受影响，超发只在新发牌时收回）
         self.io.reload(&new_cfg.io);
         // 日志级别热换（tracing reload::Layer）；非法值回退 warn 并提示
@@ -1964,11 +1966,10 @@ impl App {
                 if *src_key == key {
                     let (source, name) = (source.clone(), name.clone());
                     // 预放大倍率（ppp×3）由 ImageService 按屏幕 DPI 内部取值；
-                    // 观感增强 = image_full_sharpen* 配置（默认开：放大前在
-                    // 原图分辨率降噪（算法可切换）+ unsharp，见 imgview::sharpen_full）
-                    crate::imgview::set_dump_dir(&crate::cache::cache_dir(&self.cfg));
-                    let sharpen = crate::imgview::SharpenCfg::from_cfg(&self.cfg.image);
-                    self.img.request_full(key, source, &name, sharpen);
+                    // 观感增强 = [isp.*] 配置（默认开：full 档跑完整链
+                    // csc→降噪（算法可切换）→锐化→csc→放大→防振铃，见 isp::Tier）
+                    crate::isp::set_dump_dir(&crate::cache::cache_dir(&self.cfg));
+                    self.img.request_full(key, source, &name, self.cfg.isp.clone());
                 }
             }
         }
@@ -2275,9 +2276,8 @@ impl App {
                         let s = self.compare.as_ref().unwrap();
                         let p = &s.panes[i];
                         let (source, name2) = (p.source.clone(), p.name.clone());
-                        crate::imgview::set_dump_dir(&crate::cache::cache_dir(&self.cfg));
-                        let sharpen = crate::imgview::SharpenCfg::from_cfg(&self.cfg.image);
-                        self.img.request_full(key, source, &name2, sharpen);
+                        crate::isp::set_dump_dir(&crate::cache::cache_dir(&self.cfg));
+                        self.img.request_full(key, source, &name2, self.cfg.isp.clone());
                     }
                     let screen_px = (native * zoom * ppp).max_elem();
                     let want_full = self.cfg.image.image_compare_full_resample_enable

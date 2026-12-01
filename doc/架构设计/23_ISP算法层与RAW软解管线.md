@@ -131,19 +131,29 @@ Y 一视同仁。
 **pipe 语义**：
 
 ```rust
-pub trait Stage {
+pub trait Stage: Send + Sync {
+    fn name(&self) -> &'static str;
     /// 本站消费的像素格式（pipe 组装时按此匹配前级输出）
     fn input(&self) -> PixelFormat;
-    /// 本站产出的像素格式（通常 = input；demosaic 是 Bayer16 → Rgb8 的例外）
+    /// 本站产出的像素格式（通常 = input；csc / demosaic 是例外）
     fn output(&self) -> PixelFormat;
-    /// bypass = 参数全默认 / 算法关闭 / 该站对当前输入不适用；pipe 跳过不调用
-    fn bypass(&self, params: &IspParams) -> bool;
-    fn run(&self, px: PixelData, params: &IspParams) -> PixelData;
+    /// **build 期** bypass：仅看 config（参数关闭 / 该档位不适用）→ 不登记进 pipe
+    fn bypass(&self, cfg: &IspConfig, tier: Tier) -> bool;
+    /// **run 期** skip：前级数据缺失即直通（数据依赖，非开关联动）
+    fn skip(&self, frame: &Frame) -> bool { false }
+    /// 原地改写帧上下文（全链路零站间拷贝，格式切换时整块替换 frame.px）
+    fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String>;
 }
 pub enum PixelData {
     Bayer16(Bayer16), Rgb8(Rgb8), Yuv444(Yuv444), Yuv420(Yuv420), Yuv400(Yuv400),
 }
 ```
+
+**帧上下文 [`Frame`] = 管道里的水**（阶段 0 落地）：像素 `px: PixelData` +
+站间边车（`shoot_mask`：sharpen 产出 → antiring 消费；`pre_resize`：resize
+产出 → antiring 消费）+ 调用上下文（`resize: Option<ResizeSpec>`：屏幕 DPI ×
+档位倍率 / 尺寸封顶 / 像素预算，imgview 按档位组装；`contrast_lut`：W/S 快捷键
+per-file LUT）。站签名 `run(&mut Frame)` **原地改写**，站间零拷贝。
 
 - **前级输出 = 后级输入**：pipe 是 `Vec<Box<dyn Stage>>` 顺序执行，组装时校验
   相邻站的 `output == input`（编译期不保证，运行时 debug_assert；实际由
@@ -359,8 +369,16 @@ Yuv444 出——省一条 pipe 路径，亮度 bin 与 R/G/B bin 来源一致。
 
 ## 23.6 配置
 
-**原则**：config 是算法层参数的唯一来源；`IspParams` 由 config 段直接 serde
+**原则**：config 是算法层参数的唯一来源；`IspConfig` 由 config 段直接 serde
 映射，消费者只负责"组装一次 + 透传"。
+
+> **实施状态（阶段 0，2026-12-01 落地）**：config 结构为**每算法一个子节**
+> （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]`），
+> 每个子节映射一个独立 struct（`SharpenConfig` / `DenoiseConfig` /
+> `AntiringConfig` / `CcmConfig`，站文件直接持有，config 编辑器按节跳转直达
+> 算法）；总 struct 命名 `IspConfig`（原设计稿写作 `IspParams`）。
+> **`resize` 不是 config 键**：尺寸编排是运行期档位上下文（`Tier::Base/Full/Raw`
+> × ppp × `ResizeSpec`），由 UI 层组装，见 23.3.3。
 
 ### 23.6.1 两张表：全局 `[isp]` 与预设级 `[raw.demux.isp]`
 
@@ -375,62 +393,72 @@ Yuv444 出——省一条 pipe 路径，亮度 bin 与 R/G/B bin 来源一致。
 
 ```toml
 [isp]                                 # 全局算法参数（imgview 与 raw 共享）
-sharpen = true                        # yuv444::sharpen 站开关
-sharpen_amount = 0.5
-sharpen_sigma = 1.5
-sharpen_white_edge_curve = [[100,1.0],[150,0.9],[200,0.6],[240,0.3],[255,0.05]]
-sharpen_white_edge_gain = 1.0
-sharpen_white_edge_dilate = 1
-denoise = true                        # yuv444::denoise 站开关
-denoise_algo = "guided"               # "guided" / "bilateral"
-guided_strength = 5
-guided_radius = 1
-bilateral_strength = 10
-antiring = true                       # rgb::antiring 站开关
-resize = true                         # rgb::resize 站开关（imgview 高清档放大；raw 默认关）
 raw_max_pixels = 24_000_000           # 软解分辨率上限，超过走 mpv（23.7）
-dump_shoot = false
+
+[isp.sharpen]                         # yuv444::sharpen 站（unsharp + 白边抑制）
+enable = true
+amount = 1.0                          # 增强强度（沿用代码现值；>0.8 光晕明显，控噪优先调 σ/降噪）
+sigma = 1.5                           # 半径 σ（决定强化频带）
+white_edge_curve = [[100.0, 1.0], [150.0, 0.9], [200.0, 0.6], [240.0, 0.3], [255.0, 0.05]]
+white_edge_gain = 1.0
+white_edge_dilate = 1
+dump_shoot = false                    # shoot 掩码 / 曲线 / Y / 增强图 dump 调试开关
 dump_curve = false
 dump_y = false
 dump_enhance = false
+
+[isp.denoise]                         # yuv444::denoise 站（两算法参数独立，algo 二选一）
+enable = true                         # 独立于锐化
+algo = "guided"                       # "guided" / "bilateral"；非法回退导向 + WARN
+bilateral_strength = 10.0             # 双边颜色容忍度 σc
+guided_strength = 10.0                # 导向结构容忍度 D（内部 ε = D²）
+guided_radius = 1                     # 导向窗口半径（1 = 3×3）
+
+[isp.antiring]                        # rgb::antiring 站
+enable = true
+
+[isp.ccm]                             # rgb::ccm 站（3×3 矩阵 + 偏移，12 参数可配）
+matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+offset = [0.0, 0.0, 0.0]
 
 [[raw.demux]]
 match = "*.raw"
 pixfmt = "bayer_auto16le"
 bit_shift = 4
-[raw.demux.isp]                       # 预设级：表内嵌表，每条预设独立
+[raw.demux.isp]                       # 预设级：表内嵌表，每条预设独立（阶段 3）
 black_level = 0                       # bayer::black_level 站（存储原值单位，扣在位深归一前）
 white_level = 4095                    # 位深归一分母；0 = 按 bits 推满量程
 wb = [1.0, 1.0, 1.0]                  # bayer::wb 站：R/G/B 增益（demosaic 前 per-CFA 通道乘）
 demosaic = "bilinear"                 # 占位实现；后续整体替换为外部 CFA 算法（bayer raw → RGB888）
 ```
 
-**键名迁移**：现有 `[image]` 段里 12 个 `image_full_*` 键是算法参数而非图片
-服务参数，搬到 `[isp]` 并去掉前缀。**决策：直接迁移，不保留旧键 alias**——
-config 加载时旧键若仍在 `[image]` 段会被 serde 拒绝（`deny_unknown_fields`）
-或忽略（取决于现有策略），用户需手动把键移到 `[isp]`。配合一次性 WARN 日志
-"检测到旧版 image_full_* 键，请迁移到 [isp] 段（见 config.toml 模板）"。
-`config_edit` 编辑器模板同步更新。`image_full_threshold` 是"何时触发 full 档"
-的服务参数，**留在 `[image]`**。
+**键名迁移（已完成，2026-12-01）**：原 `[image]` 段 12 个 `image_full_*` 键是
+算法参数而非图片服务参数，已搬到 `[isp]` 子节并去掉前缀。**决策：直接迁移，
+不保留旧键 alias**——加载时检测旧键打一次性 WARN "检测到旧版 image_full_* 键，
+请迁移到 [isp] 段（见 config.toml 模板）"，旧键随后从 config 结构体删除（serde
+忽略未知字段）。`config_edit` 编辑器模板同步更新。`image_full_threshold` 是
+"何时触发 full 档"的服务参数，**留在 `[image]`**。
 
-### 23.6.2 `IspParams` 结构
+### 23.6.2 每算法独立 config struct（已落地）
 
-每个字段对应一个站的开关或参数；站 `bypass()` 读自己那组字段：
+每个算法站持有专属 struct（站文件即 struct 定义处，config 编辑器按节跳转
+直达算法）；站 `bypass()` 只读自己那个 struct：
 
-| 站 | 字段 | 类型 | 范围 / 枚举 | 默认 |
-|---|---|---|---|---|
-| `yuv444::sharpen` | `sharpen` | bool | — | true |
-| | `sharpen_amount` / `sharpen_sigma` | f32 | 0~2 / 0.1~4 | 0.5 / 1.5 |
-| | `sharpen_white_edge_curve` | `Vec<(f32,f32)>` | x∈(0,255] 递增、y∈[0,1]；空 = 关 | 现有默认曲线 |
-| | `sharpen_white_edge_gain` / `_dilate` | f32 / u32 | clamp [1,1024] / [0,4] | 1.0 / 1 |
-| `yuv444::denoise` | `denoise` | bool | — | true |
-| | `denoise_algo` | enum | guided / bilateral（非法回退 guided + WARN） | guided |
-| | `guided_strength` / `guided_radius` | f32 / u32 | 0~100 / 1~8 | 5 / 1 |
-| | `bilateral_strength` | f32 | 0~100 | 10 |
-| `rgb::antiring` | `antiring` | bool | — | true |
-| `rgb::resize` | `resize` | bool | — | true（imgview）；raw 路径传 false |
-| —（路由） | `raw_max_pixels` | u64 | — | 24M |
-| `dump_*` | bool ×4 | — | false |
+| 站 | struct（`[isp.*]` 子节） | 关键字段 | 类型 | 范围 / 枚举 | 默认 |
+|---|---|---|---|---|---|
+| `yuv444::sharpen` | `SharpenConfig`（`[isp.sharpen]`） | `enable` | bool | — | true |
+| | | `amount` / `sigma` | f32 | 0~2 / 0.1~4 | **1.0** / 1.5（勘误：原设计稿 amount=0.5，落地沿代码现值 1.0） |
+| | | `white_edge_curve` | `Vec<(f32,f32)>` | x∈(0,255] 递增、y∈[0,1]；空 = 关 | 现有默认曲线 |
+| | | `white_edge_gain` / `white_edge_dilate` | f32 / u32 | clamp [1,1024] / [0,4] | 1.0 / 1 |
+| | | `dump_shoot` / `dump_curve` / `dump_y` / `dump_enhance` | bool ×4 | — | false |
+| `yuv444::denoise` | `DenoiseConfig`（`[isp.denoise]`） | `enable` | bool | — | true（独立于锐化） |
+| | | `algo` | enum | guided / bilateral（非法回退 guided + WARN） | guided |
+| | | `guided_strength` / `guided_radius` | f32 / u32 | 0~100 / 1~8 | **10.0** / 1（勘误：原设计稿 guided=5，落地沿代码现值 10） |
+| | | `bilateral_strength` | f32 | 0~100 | **10.0** |
+| `rgb::antiring` | `AntiringConfig`（`[isp.antiring]`） | `enable` | bool | — | true |
+| `rgb::ccm` | `CcmConfig`（`[isp.ccm]`） | `matrix` / `offset` | f32 3×3 + [f32;3] | 12 参数可配 | 单位阵 / 零偏移 |
+| `rgb::resize` | **无 config** | `ResizeSpec`（factor/cap/max_pixels） | 运行期 | 由 UI 层按 `Tier` × ppp 组装 | —（不进 config） |
+| —（路由） | `IspConfig` 顶层（`[isp]`） | `raw_max_pixels` | u64 | — | 24M |
 
 `RawIspParams`（预设级）：`black_level: u32`、`white_level: u32`、`wb: [f32;3]`、
 `demosaic: enum {Bilinear}`（占位；外部 CFA 算法接入后扩变体）。非法值回退
@@ -630,22 +658,29 @@ pub(crate) struct IspHash(u64);
 
 ## 23.11 实施路线
 
-### 阶段 0：pipe 骨架 + 无损 CSC + 搬算法
+### 阶段 0：pipe 骨架 + 无损 CSC + 搬算法 —— **已完成（2026-12-01）**
 
-- 新建 isp 骨架：`mod.rs`（`Stage` trait / `PixelFormat` / `PixelData` /
-  `build_pipe`，先只实现 Rgb8 → Rgb8 路径）+ `plane.rs` + `csc/` 两文件 +
-  `yuv444/`、`rgb/` 各算法文件（目录结构见 23.2）；
-- **无损 CSC**（23.3.2 方案 A）：`csc::rgb8_to_yuv444` / `yuv444_to_rgb8`，
-  单测 `rgb8 → yuv444 → rgb8` 全 256³ 采样逐像素相等（或至少 10⁶ 随机样本零差）；
-- 把 imgview 的 `denoise_step` / `sharpen_step` / `shoot_*` / `bilateral_3x3` /
+- ✅ 新建 isp 骨架：`mod.rs`（`Stage` trait / `PixelFormat` / `PixelData` /
+  `Frame` 帧上下文 / `Pipe` / `build_pipe`，Rgb8 → Rgb8 路径）+ `plane.rs` +
+  `csc/` 两文件 + `yuv444/`、`rgb/` 各算法文件（目录结构见 23.2）；
+- ✅ **无损 CSC**（23.3.2 方案 A）：`csc::rgb8_to_yuv444` / `yuv444_to_rgb8`，
+  定点"高 8 位 + 余数"实现；单测 `rgb8 → yuv444 → rgb8` 全 256³ 采样逐像素相等；
+- ✅ imgview 的 `denoise_step` / `sharpen_step` / `shoot_*` / `bilateral_3x3` /
   `guided_denoise` / `box_filter` / `max_dilate` / `antiring*` / `contrast_lut` /
-  `apply_contrast` / `resample` 族搬入对应站，算法读 `Yuv444.y` 高 8 位
-  （`Plane<u16>` → 取高字节视图，与现有 `GrayImage` 逻辑同构）；
-- `SharpenCfg` → `IspParams`（字段改名，`from_cfg` 读 `[isp]` 段；旧键
-  `image_full_*` 从 `ImageConfig` 删除，加载时检测旧键打 WARN）；
-- imgview 的 `finish_static` / `build_full` 改调 `build_pipe(Rgb8, Rgb8, &params)`；
-- 单测：行为类断言保留（压噪 / 保边 / 白边抑制方向），依赖 Δ 回写精确数值的
-  断言按新路径重写；`cargo test` 全绿即阶段完成。
+  `apply_contrast` / `resample` 族搬入对应站，算法读 `Yuv444.y` 高 8 位；
+  新增 `rgb::ccm` 站（12 参数可配矩阵，默认单位阵）；
+- ✅ `SharpenCfg` → `IspConfig`（每算法子节 struct；旧键 `image_full_*` 从
+  `ImageConfig` 删除，加载时检测旧键打 WARN）；
+- ✅ imgview 的 `finish_static` / `build_full` 改调 `build_pipe`，按
+  `Tier::Base / Tier::Full` 编排两次放大（基础档 ×ppp 预放大，full 档完整链
+  ×ppp×3 + antiring）；
+- ✅ 单测：行为类断言保留（压噪 / 保边 / 白边抑制方向），依赖 Δ 回写精确数值的
+  断言按新路径重写；`cargo test` 296 passed / 0 failed，阶段完成。
+
+**落地偏差记录（相对设计稿）**：①总 struct 命名 `IspConfig`；②`resize` 不进
+config（`ResizeConfig` 已删，尺寸编排归 UI 层 `Tier` × `ResizeSpec`，`IspConfig::OFF`
+下 Base/Full 档仍登记 resize 保证预放大生效，仅 Raw 档 pipe 为空）；③默认值
+amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）。
 
 ### 阶段 1：Bayer16 / Yuv420 入口 + rawdec 接入
 
@@ -709,6 +744,9 @@ pub(crate) struct IspHash(u64);
 | 21 | 无损 CSC 方案（原待决策 #8） | **必须无损**（用户：内存不在乎）：方案 A（定点余数）——无损满足且算法读高 8 位语义不变，无需 f32 重写全部 luma 算法（23.3.2） |
 | 22 | `SharpenCfg` 改名 `IspParams` 是否同 PR（原待决策 #11） | **是**：改名与搬家同 PR（23.11 阶段 0） |
 | 23 | 直方图出口（原待决策 #12） | **从 Rgb8 出**：现有 `Histogram::compute` 不动，R/G/B 与亮度 bin 来源一致（23.5.3） |
+| 24 | 帧数据在站间怎么传（阶段 0 实施决议） | **公用帧上下文 `Frame`**：像素 `px` + 站间边车（shoot 掩码 / 放大前源）+ 调用上下文（`ResizeSpec` / per-file LUT）；站签名 `run(&mut Frame)` **原地改写**，全链路零站间拷贝（23.3.1） |
+| 25 | 每算法 config 组织（阶段 0 实施决议） | **每算法一个子节 + 独立 struct**（`[isp.sharpen]` → `SharpenConfig` 等，站文件持有）；总 struct `IspConfig`；`SharpenCfg` → `IspConfig` 而非 `IspParams`（23.6） |
+| 26 | `resize` 是否为 config 键（阶段 0 实施决议） | **不是**：尺寸编排属 UI 层职责（两次放大 = `Tier::Base` ×ppp / `Tier::Full` ×ppp×3），运行期以 `ResizeSpec` 注入 `Frame`，不受 config 开关控制；`ResizeConfig` 删除，`IspConfig::OFF` 下 Base/Full 仍登记 resize（仅 Raw 档 pipe 为空）（23.3.3 / 23.6.2） |
 
 ### 待决策
 

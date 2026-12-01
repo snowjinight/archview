@@ -19,11 +19,16 @@ pub struct Config {
     /// 相机 RAW 照片与非标裸数据（raw dump）配置（PLAN_raw_media.md）
     pub raw: RawConfig,
     pub player: PlayerConfig,
-    /// 图片预览管线（纹理直显/缓存/高清档与观感增强调参）——原在 [ui] 节，
+    /// 图片预览管线（纹理直显/缓存/高清档触发阈值）——原在 [ui] 节，
     /// 键多且含算法调参，独立成节。旧配置 [ui] 下遗留的 image_* 键被 serde
     /// 静默忽略（值失效），缺键由 backfill 按默认值补进 [image]；
-    /// 旧布局文件需手动搬移一次（个人工具不做常驻迁移代码）
+    /// 旧布局文件需手动搬移一次（个人工具不做常驻迁移代码）。
+    /// 观感增强算法参数（锐化/降噪/防振铃）已迁至 [isp] 节（见 [`IspConfig`]），
+    /// 本节只留图片服务参数
     pub image: ImageConfig,
+    /// ISP 算法层参数（doc/架构设计/23 §23.6）：imgview 图片放大链与 raw
+    /// 软解链**共用同一份**（同一张图走两条链锐化程度必须一致）
+    pub isp: IspConfig,
     pub ui: UiConfig,
     pub extract: ExtractConfig,
     /// 非 UTF-8 字节兜底代码页（WHATWG 标签，如 "gbk"/"big5"/"shift_jis"/"euc-kr"）：
@@ -689,20 +694,16 @@ impl Default for PlayerConfig {
     }
 }
 
-/// 白边抑制默认曲线（imgview 构建查表与本 Default/模板共用，单一来源，
-/// 2026-11-18 用户 release 实测定版）：100 前几乎不抑制（细纹理不误伤），
-/// 100→150 轻压，150→200/200→240 渐进，240→255 收到 0.05（极强边保留
-/// 5% 锐感防钝化）
-pub const DEFAULT_WHITE_EDGE_CURVE: [(f32, f32); 5] = [
-    (100.0, 1.0),
-    (150.0, 0.9),
-    (200.0, 0.6),
-    (240.0, 0.3),
-    (255.0, 0.05),
-];
+/// ISP 算法层参数（[isp] 节，doc/架构设计/23 §23.6）：子节 = 算法站
+/// （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]`），
+/// 每个 struct 定义在对应算法站文件内（config 编辑器按节跳转直达算法）。
+/// 尺寸编排（预放大倍率/封顶）是运行期档位上下文（Tier × ppp），不在 config。
+/// imgview 图片放大链与 raw 软解链共用同一份；原 [image] 段 `image_full_*` 键
+/// 已直接迁移、**不保留 alias**（决议 #4）。加载时检测旧键残留打 WARN
+pub use crate::isp::IspConfig;
 
-/// 图片预览管线配置（[image] 节）：纹理直显开关/缓存/尺寸档位 + 高清档
-/// 观感增强（降噪+锐化）算法调参。键名沿用旧 image_* 前缀（迁移纯搬移不重命名）
+/// 图片预览管线配置（[image] 节）：纹理直显开关 / 缓存 / 尺寸档位 / full
+/// 触发阈值。观感增强算法参数已迁至 [isp] 节（各算法站独立子节）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImageConfig {
@@ -728,121 +729,12 @@ pub struct ImageConfig {
     /// 处逐纹素直出、锐度完整；200%~300% 为 0.67~1× 轻微缩采样（静止图
     /// 无感）；调大（如 3.0）甜点后移且基本关闭
     pub image_full_threshold: f32,
-    /// 高清档放大前在原图分辨率执行观感增强（双边降噪 → unsharp 锐化，
-    /// 把边缘坡度先变陡，Lanczos 插值保持陡峭过渡；实测深放大观感增益
-    /// 明显，默认开——噪点同步放大由前置降噪对冲，强对比边缘可能有轻微
-    /// 光晕，关掉可 A/B 对比）
-    pub image_full_sharpen: bool,
-    /// unsharp 锐化强度 amount（0~2，默认 0.5）：out = px + amount×
-    /// (px − blur(px))——差值（原图 − 模糊参照）的放大倍数，正向增强另乘
-    /// 白边抑制比（见 image_full_sharpen_white_edge_curve）。越大"细节提出再加回"的
-    /// 力度越猛：边缘越脆，超 ~0.8 光晕/振铃明显；噪点随 amount 同步放大
-    /// ——控噪优先调 sigma/降噪，而不是减 amount
-    pub image_full_sharpen_amount: f32,
-    /// unsharp 半径 σ 像素（0.1~4，默认 1.5）：blur_σ 在 σ 尺度上做加权
-    /// 平均，σ 越大平均范围越大——细高频（噪点、细纹理）模糊后剩得越少，
-    /// 差值项里占比越低、被强化的量越少（天然抗噪点放大）；而中大尺度
-    /// 边缘（轮廓等）在差值里仍存在，成为主要强化对象。即 σ 决定强化
-    /// 频带，越大频带越低："颗粒感"变"体积感"，光晕宽度也 ~σ。σ1.5 +
-    /// 双边 3×3 组合实测暗部投影分层（双边小窗口平滑弱，量化台阶残留被
-    /// 大 σ 锐化拉开），导向 r≥2 平滑强无此问题——分层时优先切导向或降
-    /// σ，而不是只降 σ。JPEG 块效应等低频压缩噪例外——升 σ 反而会被当
-    /// 结构拾取放大，此时降 amount 或关锐化
-    pub image_full_sharpen_sigma: f32,
-    /// 白边抑制曲线（config image_full_sharpen_white_edge_curve）：折点
-    /// [shoot_v, ratio] 数组，折点间分段线性插值（隐含首点 [0,1]，末点后
-    /// 平坦 = 末点 ratio）。shoot_v = 逐点 3×3/5×5/7×7 多尺度亮度方差按
-    /// 相机 ISP shoot.c mode 0 整数组合出的强边标记（0~255，大 = 孤立强边
-    /// ——unsharp 白边亮晕的来源；细纹理/噪点 shoot_v≈0）。正向增强乘
-    /// ratio（只压亮侧 d>0），暗侧压暗不受影响。曲线语义：shoot_v 小时
-    /// ratio≈1 细纹理全额保留，到拐点后渐进压到 0——比单斜率直线观感好
-    /// （直线低段把弱边也压太多，用户实测弃用）。校验：x ∈ (0,255] 严格
-    /// 递增、y ∈ [0,1]，非法回退默认曲线并 WARN；空数组 = 关闭（连方差
-    /// 计算都跳过）。末点 [255, 0.05] = 极强边保留 5% 增强不掉锐感
-    pub image_full_sharpen_white_edge_curve: Vec<(f32, f32)>,
-    /// shoot 敏感度增益（config image_full_sharpen_white_edge_gain，默认
-    /// 1.0）：乘在跨尺度方差差（v7−v3、v7−v5，**方向保留不取 abs**——实测
-    /// abs 响应毛躁、点亮细结构反转差值导致结构紊乱；方向保留只响应宽边
-    /// flank，边缘带干净但偏在真边缘外侧 1~2px）上再组合 shoot_v。缓坡等
-    /// 边缘的方差差量级小、落在 0..255 低段——增益把它线性展宽到全程，
-    /// 让默认曲线拐点（150 起）对得上。1.0 = 最接近原始 shoot.c 语义；
-    /// 使用 clamp [1, 1024]
-    pub image_full_sharpen_white_edge_gain: f32,
-    /// shoot flank 带外扩半径（config image_full_sharpen_white_edge_dilate，
-    /// 0~4 默认 1，0 = 关）：方向保留的方差差响应呈"高亮带在真边缘外侧
-    /// 1~2px"（边缘正中 v3≈v7≈v5 差值收敛为低值）——max 膨胀外扩
-    /// （1 = 外扩 1px，2 = 外扩 2px）覆盖真边缘线本身。ratio、dump、防振铃
-    /// 掩码都吃外扩后的 shoot_v（所见即所得）；clamp [0, 4]
-    pub image_full_sharpen_white_edge_dilate: u32,
-    /// 锐化前保边降噪（压平坦区噪点不糊边缘；默认开）
-    pub image_full_denoise: bool,
-    /// 降噪算法切换："guided"（导向滤波，默认——A/B 实测锯齿最弱、弱纹理
-    /// 保留最好）/"bilateral"（双边 3×3，眼部更锐但弱纹理敏感）。
-    /// 两算法参数独立、用对应算法名前缀区分（image_full_bilateral_* /
-    /// image_full_guided_*），strength 同量纲（亮度差容忍级）可同值对比。
-    /// 非法值回退导向并 WARN（不静默）
-    pub image_full_denoise_algo: String,
-    /// 双边降噪颜色容忍度 σc（0~100 亮度级，默认 10，仅 algo = "bilateral"
-    /// 生效）：亮度差小于它的邻点参与平均。影响档位：
-    ///   5~10 = 温和：只压最细噪点，毛孔/弱纹理基本全保，噪点有残留；
-    ///   10~20 = 通用：平坦区噪点压净，皮肤渐变开始轻微涂抹；
-    ///   20~50 = 激进：噪点（含中尺度斑块）压得净，弱纹理明显抹平；
-    ///   >50 ≈ 普通模糊：绝大多数邻点参与平均，边缘也糊。
-    /// 涂抹感重 → 调小；噪点残留 → 调大
-    pub image_full_bilateral_strength: f32,
-    /// 导向降噪结构容忍度（0~100 亮度级，默认 5，仅 algo = "guided" 生效）：
-    /// 语义 = 局部亮度差容忍 D，内部换算 ε = D²（方差阈值）——方差 ≪ ε 的
-    /// 区域（平坦/噪点）被平均压噪，方差 ≫ ε 的区域（边缘/渐变）原值保留。
-    /// 影响档位（同等数值下涂抹感轻于双边——判据是整窗方差而非点到点差）：
-    ///   3~8 = 温和（默认 5）：只压细噪点，皮肤渐变/头发过渡带完整保留；
-    ///   15~30 = 通用（高 ISO 重噪）：噪点幅度大，ε 提到 std 10~15 级才压得住；
-    ///   30~60 = 激进（胶片颗粒/老照片）：中尺度斑块也压，弱纹理明显涂抹；
-    /// 注意噪点本身抬高局部方差——重噪图需要更大 D 才压得住。
-    /// 涂抹感重 → 调小；噪点残留 → 调大
-    pub image_full_guided_strength: f32,
-    /// 导向滤波窗口半径（1~8，默认 1，仅 algo = "guided" 生效）。影响档位：
-    ///   1（3×3）= 默认（人像实测定版）：刚好覆盖 1~2px 噪点自相关尺度，
-    ///     方差估计最局部、弱纹理判据最敏锐；大窗口会把发丝间隙/毛孔的
-    ///     方差被窗口平均稀释 → 误判平坦 → 涂抹/锯齿；
-    ///   2~4（5×5~9×9）= 重噪图（噪点成团/中尺度斑块）；
-    ///   5~8 = 低频色斑也能压，但平坦区涂抹感明显、弱纹理发糊。
-    /// 时间与半径无关（O(1)/px 滑动均值），内存亦无关
-    pub image_full_guided_radius: u32,
-    /// 防振铃（默认开）：Lanczos3 负瓣在强边两侧产生越出源邻域值域的
-    /// 过冲/欠冲（Gibbs 振铃，深放大后白线/暗线）——放大输出像素 clamp
-    /// 回源对应 cell 逐通道 min/max：域内合法信号（边缘过渡/细纹理/1px
-    /// 亮线）恒等映射不动、越界值必为插值伪像才被剪，锐度无损（mpv
-    /// zscale antiring 同思路）。与 shoot 白边抑制互补：shoot 治放大前
-    /// unsharp 白边，这个治放大时 Lanczos 振铃。仅高清放大档生效
-    pub image_full_antiring: bool,
     /// 对比视图 full 重采样使能（默认关）：多图对比下主栏深放大是否
     /// 解码 ×ppp×3 高密度纹理。对比的目的是"同屏看差异"，base 档纹理
     /// （×ppp 预放大）已够用，full 档主栏与 base 档副栏锐度不一致反而
     /// 干扰判断，且逐次主栏切换触发的 full 解码是纯性能开销——故默认关，
     /// 单图模式不受此键影响（恒允许升级）
     pub image_compare_full_resample_enable: bool,
-    /// debug：锐化算法 dump shoot 边缘图（默认关）。开启后每次高清档解码把
-    /// shoot_v（多尺度方差强边标记 0~255）直出灰度 bmp 到缓存目录
-    /// debug/sharpen_shoot_dump.bmp（固定名覆盖）：白 = 强边（白边抑制
-    /// 生效区）、黑 = 细纹理。用于肉眼验证边缘检测是否正确
-    pub image_full_sharpen_dump_shoot: bool,
-    /// debug：锐化算法 dump 白边抑制曲线查表（默认关）。开启后把实际使用
-    /// 的 shoot_v→ratio 插值结果写缓存目录 debug/sharpen_curve_dump.txt
-    /// （256 行，固定名覆盖）：用于验证配置折点的分段线性插值是否正确生效
-    pub image_full_sharpen_dump_curve: bool,
-    /// debug：锐化算法 dump 前后 Y 通道（默认关）。锐化为 Y 通道单通道
-    /// unsharp（色度不锐化），开启后把锐化输入 Y（降噪后）与锐化输出 Y
-    /// 各存一张 8bit 灰度 bmp（debug/sharpen_y_before.bmp、
-    /// debug/sharpen_y_after.bmp，固定名覆盖）：用于逐点核对锐化在亮度上
-    /// 做了什么
-    pub image_full_sharpen_dump_y: bool,
-    /// debug：锐化算法 dump shoot 白边抑制前后的增强量（默认关）。开启后
-    /// 把"未抑制增强量"（amount×d）与"抑制后增强量"（amount×d×ratio）各
-    /// 存一张 8bit 灰度 bmp（debug/sharpen_delta_before.bmp、
-    /// debug/sharpen_delta_after.bmp，固定名覆盖）：差异值有正有负，**整体
-    /// +128 偏移**（128 = 零点增强），两图相减即白边抑制实际削掉的量，
-    /// 用于核对抑制效果是否对准 halo
-    pub image_full_sharpen_dump_enhance: bool,
 }
 
 impl Default for ImageConfig {
@@ -853,23 +745,7 @@ impl Default for ImageConfig {
             image_max_dim: 4096,
             image_orig_cache_mb: 512,
             image_full_threshold: 2.0,
-            image_full_sharpen: true,
-            image_full_sharpen_amount: 1.0,
-            image_full_sharpen_sigma: 1.5,
-            image_full_sharpen_white_edge_curve: DEFAULT_WHITE_EDGE_CURVE.to_vec(),
-            image_full_sharpen_white_edge_gain: 1.0,
-            image_full_sharpen_white_edge_dilate: 1,
-            image_full_denoise: true,
-            image_full_denoise_algo: "guided".into(),
-            image_full_bilateral_strength: 10.0,
-            image_full_guided_strength: 10.0,
-            image_full_guided_radius: 1,
-            image_full_antiring: true,
             image_compare_full_resample_enable: false,
-            image_full_sharpen_dump_shoot: false,
-            image_full_sharpen_dump_curve: false,
-            image_full_sharpen_dump_y: false,
-            image_full_sharpen_dump_enhance: false,
         }
     }
 }
@@ -948,6 +824,7 @@ impl Default for Config {
             raw: RawConfig::default(),
             player: PlayerConfig::default(),
             image: ImageConfig::default(),
+            isp: IspConfig::default(),
             ui: UiConfig::default(),
             extract: ExtractConfig::default(),
             codepage: "gbk".into(),
@@ -1072,6 +949,7 @@ impl Config {
         // ---- 纯即时节：整节比较（使用点现读 / 已有热更接口）----
         if self.io != new.io
             || self.image != new.image
+            || self.isp != new.isp
             || self.ui != new.ui
             || self.extract != new.extract
             || self.vartidy != new.vartidy
@@ -1119,7 +997,9 @@ impl Config {
                         path.display()
                     )
                 })?;
+                Self::warn_legacy_isp_keys(&text);
                 Self::backfill(path, &text);
+                let cfg = Self::post_validate(cfg);
                 return Ok(cfg);
             }
         }
@@ -1129,6 +1009,45 @@ impl Config {
         std::fs::write(dst, DEFAULT_TOML.trim_start())
             .map_err(|e| format!("写入配置失败 {}: {e}", dst.display()))?;
         Ok(cfg)
+    }
+
+    /// 加载后校验：非法值（曲线折点 / 算法名）已回退默认，WARN 让用户知道
+    fn post_validate(cfg: Config) -> Config {
+        for w in cfg.isp.validate() {
+            tracing::warn!("{w}");
+        }
+        cfg
+    }
+
+    /// 旧键迁移提示（决议 #4：直接迁移不保留 alias）：`[image]` 段里残留的
+    /// `image_full_{sharpen,denoise,bilateral,guided,antiring}*` 键会被 serde
+    /// 静默忽略——按原始 TOML 文本检测一次，提醒用户搬到 `[isp.*]` 子节
+    fn warn_legacy_isp_keys(text: &str) {
+        const LEGACY: &[&str] = &[
+            "image_full_sharpen",
+            "image_full_denoise",
+            "image_full_bilateral",
+            "image_full_guided",
+            "image_full_antiring",
+        ];
+        let Ok(doc) = text.parse::<DocumentMut>() else {
+            return;
+        };
+        let mut found = Vec::new();
+        if let Some(img) = doc.get("image").and_then(|i| i.as_table()) {
+            for (k, _) in img.iter() {
+                if LEGACY.iter().any(|p| k.starts_with(p)) {
+                    found.push(k.to_string());
+                }
+            }
+        }
+        if !found.is_empty() {
+            tracing::warn!(
+                "检测到旧版 [image] 段算法键 {}，已迁移到 [isp.*] 子节（见 config.toml 模板）；\
+                 旧键不再生效，请手动搬移",
+                found.join("、")
+            );
+        }
     }
 
     /// 用户 config 缺失键补全：以默认模板为底档，把用户文档缺的键（含注释）
@@ -1509,26 +1428,48 @@ image_orig_cache_mb = 512
 # 关闭
 image_full_threshold = 2.0
 
-# 高清档放大前在原图分辨率执行观感增强（双边降噪 → unsharp 锐化，边缘
-# 坡度先变陡，Lanczos 插值保持陡峭过渡；实测深放大观感增益明显，默认开；
-# 噪点同步放大由前置降噪对冲，强对比边缘可能有轻微光晕，关掉可 A/B 对比）
-image_full_sharpen = true
+# 观感增强算法参数（锐化/降噪/防振铃/CCM）见下方 [isp] 节——
+# 原 [image] 段 image_full_* 算法键已整体迁移，不保留别名
 
-# unsharp 锐化强度 amount（0~2）：out = px + amount×(px − blur(px))——差值
-# （原图 − 模糊参照）的放大倍数，正向增强另乘白边抑制比（见
-# image_full_sharpen_white_edge_curve）。越大"细节提出再加回"的力度越猛：边缘越脆，
-# 超 ~0.8 光晕/振铃明显；噪点随 amount 同步放大——控噪优先调 sigma/降噪，
-# 而不是减 amount
+# 对比视图 full 重采样使能（默认关）：多图对比下主栏深放大是否解码
+# ×ppp×3 高密度纹理。对比的目的是"同屏看差异"，base 档纹理已够用，
+# full 档主栏与 base 档副栏锐度不一致反而干扰判断，主栏切换还逐次触发
+# full 解码——默认关。单图模式不受此键影响（恒允许升级）
+image_compare_full_resample_enable = false
+
+# ============ ISP 算法层（观感增强） ============
+# 算法层固定拓扑（doc/架构设计/23）：Rgb8 → CSC → 降噪 → 锐化 → CSC →
+# CCM → 放大 → 防振铃。每个算法站独立子节 = 独立 config struct（跳转直达
+# 站文件）；尺寸编排（预放大倍率/封顶/预算）是运行期档位上下文，不在此配置。
+# 高清档（full）解码时全链生效；基础档（翻页）只做预放大、零增强。
+# 参数热重载即时生效（已解码纹理按缓存键哈希自动陈旧、重开重解码）
+
+[isp]
+
+# 软解分辨率上限（像素数，默认 24M）：raw 软解入口超过此值回退 mpv
+# （阶段 2 路由判据，本期仅占位）
+raw_max_pixels = 24000000
+
+# ---- unsharp 锐化（含白边抑制与 debug dump）----
+[isp.sharpen]
+
+# 站开关
+enable = true
+
+# unsharp 强度 amount（0~2）：out = px + amount×(px − blur(px))——差值
+# （原图 − 模糊参照）的放大倍数，正向增强另乘白边抑制比（见 white_edge_
+# curve）。越大"细节提出再加回"的力度越猛：边缘越脆，超 ~0.8 光晕/振铃
+# 明显；噪点随 amount 同步放大——控噪优先调 sigma/降噪，而不是减 amount
 #
 # 场景参数参考（strength/radius 为导向算法；amount 随降噪强度联动——
 # 降噪留的高频多可锐猛些，降噪猛则锐化收敛，避免锐化把涂抹痕迹放大）：
 #   室内人像（默认）        strength 10   radius 1   amount 1.0
 #   暗光/高ISO（夜景弱光）  strength 15~25  radius 1~2  amount 0.4~0.45
 #   风景/建筑（白天低ISO）  strength 3 或降噪关  radius 1  amount 0.5
-#   漫画/线稿/截图          降噪关（image_full_denoise = false）  amount 0.3~0.4
+#   漫画/线稿/截图          降噪关（[isp.denoise] enable = false）  amount 0.3~0.4
 #   JPEG 重压缩网络图       strength 8~10  radius 2  amount 0.3~0.35
 #   胶片扫描/老照片颗粒     strength 20~30  radius 2  amount 0.3~0.4
-image_full_sharpen_amount = 1
+amount = 1.0
 
 # unsharp 半径 σ 像素（0.1~4）：blur_σ 在 σ 尺度上做加权平均，σ 越大平均
 # 范围越大——细高频（噪点、细纹理）模糊后剩得越少，差值项里占比越低、
@@ -1538,123 +1479,92 @@ image_full_sharpen_amount = 1
 # 窗口平滑弱，量化台阶残留被大 σ 锐化拉开），导向 r≥2 平滑强无此问题
 # ——分层时优先切导向或降 σ，而不是只降 σ。JPEG 块效应等低频压缩噪例外
 # ——升 σ 反而会被当结构拾取放大，此时降 amount 或关锐化
-image_full_sharpen_sigma = 1.5
+sigma = 1.5
 
 # 白边抑制曲线：折点 [shoot_v, ratio] 数组，折点间线性插值（隐含首点 [0,1]，
 # 末点后平坦 = 末点 ratio）。shoot_v = 逐点 3×3/5×5/7×7 多尺度亮度方差按相机
 # ISP shoot.c mode 0 整数组合出的强边标记（0~255）：shoot_v 大 = 孤立强边
 # （7×7 窗口方差显著高于局部 3×3）——unsharp 白边亮晕的来源；细纹理各尺度
 # 方差相近 shoot_v≈0。正向增强乘 ratio（只压亮侧 d>0 白晕），暗侧压暗全额
-# 保留——取代旧 ±20 过冲钳制（钳差值连强边锐感一起削平）。
-# 曲线语义：shoot_v 小时 ratio≈1（细纹理全额保留），到拐点后渐进压制——
-# 比单斜率直线观感好（直线低段把弱边也压太多，实测弃用）。默认曲线（2026-
-# 11-18 用户 release 实测定版）：
+# 保留。曲线语义：shoot_v 小时 ratio≈1（细纹理全额保留），到拐点后渐进压制。
+# 默认曲线（2026-11-18 用户 release 实测定版）：
 #   100 前几乎不动 → 150 降到 0.9 → 200 降到 0.6 → 240 降到 0.3 → 255 收
 #   到 0.05（极强边保留 5% 锐感防钝化）；
 # 更狠压白边改 [120,0.9],[180,0.5],[220,0.15],[255,0.0]；想完全压灭极强边把
 # 末点改 [255, 0.0]；校验 x∈(0,255] 严格递增、y∈[0,1]，非法回退默认并 WARN；
-# 空数组 [] = 关闭（连方差计算都跳过）
-image_full_sharpen_white_edge_curve = [[100.0, 1.0], [150.0, 0.9], [200.0, 0.6], [240.0, 0.3], [255.0, 0.05]]
+# 空数组 [] = 关闭（连方差计算都跳过，防振铃随之无掩码直通）
+white_edge_curve = [[100.0, 1.0], [150.0, 0.9], [200.0, 0.6], [240.0, 0.3], [255.0, 0.05]]
 
 # shoot 敏感度增益（1~1024，默认 1.0 = 最接近原始 shoot.c 语义）：乘在跨尺度
-# 方差差（v7−v3、v7−v5，方向保留不取 abs——abs 实测响应毛躁、结构紊乱已弃
-# 用）上再组合 shoot_v。缓坡等边缘的方差差量级小、落在 0..255 低段——增益
-# 把它线性展宽，让默认曲线拐点（150 起）对得上。弱边缘压不住时调大，典型
-# 2~16；过大（>64）细纹理方差差也被放大，曲线低段开始误伤——配合曲线拐点
-# 一起调
-image_full_sharpen_white_edge_gain = 1.0
+# 方差差（方向保留不取 abs——abs 实测响应毛躁已弃用）上再组合 shoot_v。
+# 缓坡等边缘的方差差量级小、落在 0..255 低段——增益把它线性展宽，让默认
+# 曲线拐点（150 起）对得上。弱边缘压不住时调大，典型 2~16
+white_edge_gain = 1.0
 
 # shoot flank 带外扩半径（0~4，默认 1，0 = 关）：方向保留的方差差响应呈
-# "高亮带在真边缘外侧 1~2px"——max 膨胀外扩（1 = 外扩 1px，2 = 外扩 2px）
-# 覆盖真边缘线本身。dump 图显示的就是外扩后的值（所见即所得）
-image_full_sharpen_white_edge_dilate = 1
+# "高亮带在真边缘外侧 1~2px"——max 膨胀外扩覆盖真边缘线本身。
+# dump 图显示的就是外扩后的值（所见即所得）
+white_edge_dilate = 1
 
-# 锐化前保边降噪（压平坦区噪点不糊边缘）
-image_full_denoise = true
+# ---- debug dump（默认全关，debug 完关掉）----
+# dump 文件落盘在缓存目录 debug/ 子目录，固定文件名覆盖；开启后每次高清档
+# 解码都写一次（bmp 为原图分辨率 8bit 灰度图，几 MB 级）
 
-# 降噪算法切换（两算法参数独立、用对应算法名前缀区分，strength 同量纲可
-# 同值对比；非法值回退导向并 WARN）：
-#   "guided"    = 导向滤波（默认）——按结构方差区分"平坦"与"渐变"（He et
-#                 al. 2010 self-guided），噪点压掉而弱纹理/过渡带保留，
-#                 锯齿感最弱、暗部渐变无分层；平坦区平均窗口更大（半径
-#                 可配），时间与半径无关（O(1)/px 滑动均值，无 exp）
-#   "bilateral" = 双边 3×3——按亮度差定权重，孤立强噪点抑制更狠、眼部
-#                 更锐；但渐进弱纹理（皮肤渐变、头发过渡带）会被吸干
-#                 （涂抹感、深放大时头发边缘呈阶梯状锯齿），大 σ 锐化下
-#                 暗部投影还可能出现分层
-image_full_denoise_algo = "guided"
+# dump shoot 边缘图：shoot_v 强边标记直出灰度 bmp（白 = 白边抑制生效区）
+dump_shoot = false
 
-# 双边降噪颜色容忍度 σc（0~100 亮度级，仅 algo = "bilateral" 生效）：亮度差
-# 小于它的邻点参与平均。影响档位：
-#   5~10 = 温和：只压最细噪点，毛孔/弱纹理基本全保，噪点有残留；
-#   10~20 = 通用：平坦区噪点压净，皮肤渐变开始轻微涂抹；
-#   20~50 = 激进：噪点（含中尺度斑块）压得净，弱纹理明显抹平；
-#   >50 ≈ 普通模糊：绝大多数邻点参与平均，边缘也糊。
-# 涂抹感重 → 调小；噪点残留 → 调大
-image_full_bilateral_strength = 10.0
+# dump 白边抑制曲线查表：实际使用的 shoot_v→ratio 插值结果 256 行 txt
+dump_curve = false
 
-# 导向降噪结构容忍度（0~100 亮度级，仅 algo = "guided" 生效）：语义 = 局部
-# 亮度差容忍 D，内部换算 ε = D²（方差阈值）——方差 ≪ ε 的区域（平坦/噪点）
-# 被平均压噪，方差 ≫ ε 的区域（边缘/渐变）原值保留，皮肤渐变、头发过渡带
-# 不被吸干。数值与双边 σc 同量纲，同值对比即可。影响档位（同等数值下涂抹感
-# 轻于双边——判据是整窗方差而非点到点差）：
-#   3~8 = 温和：只压细噪点，皮肤渐变/头发过渡带完整保留；
-#   15~30 = 通用（高 ISO 重噪）：噪点幅度大，ε 提到 std 10~15 级才压得住；
-#   30~60 = 激进（胶片颗粒/老照片）：中尺度斑块也压，弱纹理明显涂抹；
-# 注意噪点本身抬高局部方差——重噪图需要更大 D 才压得住。
-# 涂抹感重 → 调小；噪点残留 → 调大
-image_full_guided_strength = 10
+# dump 锐化前后 Y 通道：锐化输入 Y（降噪后）与输出 Y 各存一张灰度 bmp
+dump_y = false
 
-# 导向滤波窗口半径（1~8，仅 algo = "guided" 生效）。影响档位：
-#   1（3×3）= 默认（人像实测定版）：刚好覆盖 1~2px 噪点自相关尺度，方差
-#     估计最局部、弱纹理判据最敏锐；大窗口会把发丝间隙/毛孔的方差稀释
-#     → 误判平坦 → 涂抹/锯齿；
-#   2~4（5×5~9×9）= 重噪图（噪点成团/中尺度斑块）；
-#   5~8 = 低频色斑也能压，但平坦区涂抹感明显、弱纹理发糊。
-# 时间与半径无关（O(1)/px 滑动均值）
-image_full_guided_radius = 1
+# dump shoot 白边抑制前后的增强量（差异值，整体 +128 偏移）各一张 bmp
+dump_enhance = false
 
-# 防振铃（默认开）：Lanczos 放大时负瓣在强边两侧产生越出源邻域值域的过冲/
-# 欠冲（Gibbs 振铃，深放大后白线/暗线）——放大输出像素 clamp 回源对应
-# 区域的逐通道 min/max：域内合法信号（边缘过渡/细纹理/1px 亮线）恒等映射
-# 不动、越界值必为插值伪像才被剪，锐度无损（mpv zscale antiring 同思路）。
-# 与 shoot 白边抑制互补：shoot 治放大前 unsharp 白边，这个治放大时
-# Lanczos 振铃。仅高清放大档生效；强边显"肉"或怀疑压细节时可关掉对比
-image_full_antiring = true
+# ---- 保边降噪（压平坦区噪点不糊边缘；独立于锐化开关）----
+[isp.denoise]
 
-# 对比视图 full 重采样使能（默认关）：多图对比下主栏深放大是否解码
-# ×ppp×3 高密度纹理。对比的目的是"同屏看差异"，base 档纹理已够用，
-# full 档主栏与 base 档副栏锐度不一致反而干扰判断，主栏切换还逐次触发
-# full 解码——默认关。单图模式不受此键影响（恒允许升级）
-image_compare_full_resample_enable = false
+# 站开关
+enable = true
 
-# ============ debug dump（默认关，debug 完关掉）============
-# dump 文件落盘在缓存目录（[cache].cache_dir，"auto" = 系统临时目录下的
-# archview_cache）的 debug/ 子目录，固定文件名覆盖。开启后每次高清档解码
-# 都写一次（bmp 为原图分辨率 8bit 灰度图，几 MB 级），调试完请关闭。
-# 全部为锐化算法调试用途（sharpen 前缀）。
+# 算法切换（两算法参数独立，strength 同量纲可同值对比；非法值回退导向并
+# WARN）：
+#   "guided"    = 导向滤波（默认）——按结构方差区分"平坦"与"渐变"，噪点
+#                 压掉而弱纹理/过渡带保留，锯齿感最弱、暗部渐变无分层；
+#   "bilateral" = 双边 3×3——孤立强噪点抑制更狠、眼部更锐；但渐进弱纹理
+#                 会被吸干（涂抹感、深放大锯齿）
+algo = "guided"
 
-# 锐化 dump shoot 边缘图：shoot_v（多尺度方差强边标记）直出灰度 bmp
-# （debug/sharpen_shoot_dump.bmp）——白 = 强边（白边抑制生效区），黑 =
-# 细纹理（锐度全额保留区）。用于验证边缘检测是否正确
-image_full_sharpen_dump_shoot = false
+# 双边颜色容忍度 σc（0~100 亮度级，仅 algo = "bilateral" 生效）：亮度差
+# 小于它的邻点参与平均。5~10 温和 / 10~20 通用 / 20~50 激进 / >50 ≈ 普通模糊
+bilateral_strength = 10.0
 
-# 锐化 dump 白边抑制曲线查表：实际使用的 shoot_v→ratio 插值结果 256 行
-# （debug/sharpen_curve_dump.txt）——用于验证配置折点的分段线性插值是否
-# 正确生效
-image_full_sharpen_dump_curve = false
+# 导向结构容忍度（0~100 亮度级，仅 algo = "guided" 生效）：语义 = 局部亮度
+# 差容忍 D，内部换算 ε = D²——方差 ≪ ε 的区域被平均压噪，方差 ≫ ε 的区域
+# （边缘/渐变）原值保留。与双边 σc 同量纲，同值对比即可；涂抹感重 → 调小
+guided_strength = 10.0
 
-# 锐化 dump 前后 Y 通道：锐化输入 Y（降噪后）与锐化输出 Y 各存一张灰度
-# bmp（debug/sharpen_y_before.bmp、debug/sharpen_y_after.bmp）——逐点
-# 核对锐化在亮度上做了什么
-image_full_sharpen_dump_y = false
+# 导向窗口半径（1~8，仅 guided 生效）：1（3×3）= 默认（人像实测定版）；
+# 2~4 重噪图；5~8 低频色斑，但平坦区涂抹感明显、弱纹理发糊
+guided_radius = 1
 
-# 锐化 dump shoot 白边抑制前后的增强量（差异值）：before = amount×d
-# （未抑制），after = amount×d×ratio（抑制后），各存一张灰度 bmp
-# （debug/sharpen_delta_before.bmp、debug/sharpen_delta_after.bmp）——
-# 差异值有正有负，整体 +128 偏移（128 = 零点增强）；两图相减即白边抑制
-# 实际削掉的量
-image_full_sharpen_dump_enhance = false
+# ---- 防振铃（仅高清放大档生效）----
+[isp.antiring]
+
+# 站开关：Lanczos 放大负瓣在强边两侧的过冲/欠冲（Gibbs 振铃）clamp 回源
+# 对应区域逐通道 min/max——域内合法信号恒等映射，越界值必为插值伪像才剪，
+# 锐度无损。依赖锐化链产出的 shoot 掩码做定向（锐化关或曲线关闭时直通）；
+# 与 shoot 白边抑制互补：shoot 治放大前 unsharp 白边，这个治放大时振铃。
+# 强边显"肉"或怀疑压细节时可关掉对比
+enable = true
+
+# ---- CCM 色彩校正矩阵（3×3 + 偏移，默认恒等 = 不改色）----
+# out_rgb = matrix × in_rgb + offset（逐像素线性变换，raw 软解做传感器
+# → sRGB 校正用；imgview 路径默认恒等直通，站不登记）
+[isp.ccm]
+matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+offset = [0.0, 0.0, 0.0]
 
 # ============ 解压预取 ============
 [extract]
@@ -1719,6 +1629,11 @@ mod tests {
             "[raw]",
             "[player]",
             "[image]",
+            "[isp]",
+            "[isp.sharpen]",
+            "[isp.denoise]",
+            "[isp.antiring]",
+            "[isp.ccm]",
             "[ui]",
             "[extract]",
             "[vartidy]",

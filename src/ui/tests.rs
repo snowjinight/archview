@@ -1910,7 +1910,8 @@ fn heal_solid_package_uses_file_source_and_skips_when_missing() {
 /// - per-file 对比度（contrast_map）跨重播保留（重放装载自动对齐）
 #[test]
 fn replay_current_full_upgrade_inflight_and_contrast_kept() {
-    use crate::imgview::{ImageSource, SharpenCfg};
+    use crate::imgview::ImageSource;
+    use crate::isp::IspConfig;
 
     let dir = make_png_dir("tex", &["photo.png"]);
     let mut cfg = crate::config::Config::default();
@@ -1933,7 +1934,7 @@ fn replay_current_full_upgrade_inflight_and_contrast_kept() {
         key,
         ImageSource::Stream(vfs.clone(), e),
         "photo.png",
-        SharpenCfg::OFF,
+        IspConfig::OFF,
     );
     assert!(app.img.is_full_pending(key), "full 请求应在途");
 

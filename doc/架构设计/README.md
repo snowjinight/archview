@@ -46,7 +46,7 @@
 | 20 | [单实例与 Shell 集成](20_单实例与Shell集成.md) | 半单实例转发（互斥体 + WM_COPYDATA）、任务栏驻留图标拖入兜底通道与平台实测矩阵、jump list 最近项登记（文件 IDLIST / 目录 SHARDAPPIDINFOLINK 官方限制）、windows-sys 裸指针 COM 调用纪律 |
 | 21 | [RAR 固态会话驻留与编排抽象提案](21_RAR固态会话驻留与编排抽象提案.md) | RAR solid 移植 7z 驻留模型：模型差异对照、条目边界驻留设计（下游续跑/上游 Restart，状态图）、编排层抽象取舍（方案 B 共享函数，Phase A~D 已全部实施） |
 | 22 | [对话框统一抽象](22_对话框统一抽象.md) | ModalDialog 骨架（居中窗 + 右对齐按钮行 + Enter=确认/Esc=取消）、`modal_dialog_open` 全局快捷键让位门控、进度窗/日志窗/config 编辑器的范围划分 |
-| 23 | [ISP 算法层与 RAW/YUV 软解管线](23_ISP算法层与RAW软解管线.md) | 独立 isp 算法层（每算法一文件、五格式入口 Bayer16/Rgb8/Yuv444/Yuv420/Yuv400、固定拓扑 + 每站 bypass 的 pipe）、无损 RGB↔YUV444（定点余数）、rawdec 退纯输入源（bits 元数据替代 bit_shift）、软解 raw 归图片域（tex-lru / 多帧图片模型 / 路由即模态）、统一键位模型（←/→=帧、PgUp/PgDn=文件、Space=自动播放）、demosaic 占位待外部 CFA 算法（设计定稿，未实施） |
+| 23 | [ISP 算法层与 RAW/YUV 软解管线](23_ISP算法层与RAW软解管线.md) | 独立 isp 算法层（每算法一文件、五格式入口 Bayer16/Rgb8/Yuv444/Yuv420/Yuv400、固定拓扑 + 每站 bypass 的 pipe、Frame 帧上下文零拷贝）、无损 RGB↔YUV444（定点余数）、rawdec 退纯输入源（bits 元数据替代 bit_shift）、软解 raw 归图片域（tex-lru / 多帧图片模型 / 路由即模态）、统一键位模型（←/→=帧、PgUp/PgDn=文件、Space=自动播放）、demosaic 占位待外部 CFA 算法（**阶段 0 已落地**：Rgb8 入口全路径 + config [isp] 子节迁移；阶段 1~3 未实施） |
 
 > 示意图约定：架构 / 数据流 / 流程 / 时序 / 状态图统一用 **mermaid** 代码块（IDE 与 GitHub 直接渲染）；
 > 仅"键值清单"类文本（如 10 号技术选型清单）保留 `text` 格式。

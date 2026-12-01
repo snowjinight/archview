@@ -28,6 +28,7 @@
 //! 便于单测与 UI 层复用。
 
 use crate::iosched::{IoClass, IoJob, IoScheduler};
+use crate::isp::{Frame, IspConfig, PixelData, PixelFormat, ResizeSpec, Tier};
 use crate::vfs::{ArchiveVFS, VirtualEntry};
 use egui::TextureOptions;
 use image::{AnimationDecoder, GenericImageView};
@@ -220,7 +221,7 @@ enum ImgMsg {
         epoch: u64,
         buf: Vec<u8>,
         name: String,
-        sharpen: SharpenCfg,
+        sharpen: IspConfig,
     },
     /// full 槽纹理就绪（原图 ×ppp×3，见 request_full）。epoch = 发起时的
     /// full 请求代次：被 invalidate 丢弃的旧 worker 迟到产物按代次丢弃
@@ -270,6 +271,8 @@ struct PendingBase {
     max_dim: u32,
     /// 基础档预放大倍率 = 发起时屏幕 DPI（跨屏迁移后已缓存纹理不回炉）
     factor: f64,
+    /// 基础档 ISP 参数快照（提交时的 `[isp]`：基础档只消费 resize 开关）
+    isp: IspConfig,
     /// orig-lru 单张准入（预算/2）
     native_limit: u64,
     /// 会话内方向覆盖（R 键旋转不可写格式路径）
@@ -313,6 +316,9 @@ pub struct ImageService {
     /// 这里）。poll 上传期应用 LUT——解码发起在先、调对比度在后也恒拿到
     /// 最新值，无 worker 竞态
     contrast_map: std::rc::Rc<std::cell::RefCell<HashMap<ImgKey, i32>>>,
+    /// 基础档 ISP 参数（config `[isp]`，热重载经 set_isp 同步）：基础档只消费
+    /// `resize.enable`（预放大节点），降噪/锐化归 full 档（调用方每次传入）
+    isp: IspConfig,
     /// **tex-lru**：GPU 纹理缓存 LRU（front = 最近使用；back = 最久未用，
     /// 逐出候选）。全图的翻页缓存——条目内容 = base 档显示纹理（GPU 显存
     /// TextureHandle）：小图 = native×ppp 预放大、大图 = native 直出、
@@ -384,6 +390,7 @@ impl ImageService {
             rx,
             ctx,
             contrast_map,
+            isp: IspConfig::default(),
             pending: HashMap::new(),
             base_gen: 0,
             cache: VecDeque::new(),
@@ -401,6 +408,18 @@ impl ImageService {
             orientations: HashMap::new(),
             rotoverride: HashMap::new(),
         }
+    }
+
+    /// 同步基础档 ISP 参数（config 热重载）：只影响 resize 开关——增强算法
+    /// 归 full 档（每次 request_full 由调用方传入最新 config）
+    pub fn set_isp(&mut self, isp: IspConfig) {
+        self.isp = isp;
+    }
+
+    /// builder 形态（App 构造）
+    pub fn with_isp(mut self, isp: IspConfig) -> Self {
+        self.isp = isp;
+        self
     }
 
     /// 更新 LRU 容量（config 热重载同步 ui.image_cache_count）。
@@ -552,6 +571,7 @@ impl ImageService {
         // 会话内方向覆盖（R 键旋转不可写格式路径）：request 时快照下发，
         // worker 覆盖文件 EXIF 方向
         let orient_override = self.rotoverride.get(&key).copied();
+        let isp = self.isp.clone();
         self.base_gen += 1;
         let gen = self.base_gen;
         let token = self.next_token;
@@ -565,6 +585,7 @@ impl ImageService {
                 class,
                 max_dim,
                 factor,
+                isp,
                 native_limit,
                 orient_override,
             },
@@ -617,7 +638,7 @@ impl ImageService {
                         p.max_dim,
                         false,
                         p.factor,
-                        &SharpenCfg::OFF,
+                        &p.isp,
                         p.native_limit,
                         p.orient_override,
                     )
@@ -681,7 +702,7 @@ impl ImageService {
         key: ImgKey,
         source: ImageSource,
         name: &str,
-        sharpen: SharpenCfg,
+        sharpen: IspConfig,
     ) {
         if self.has_full(key) || self.is_full_pending(key) || self.is_full_failed(key) {
             return;
@@ -731,7 +752,7 @@ impl ImageService {
         key: ImgKey,
         source: ImageSource,
         name: &str,
-        sharpen: SharpenCfg,
+        sharpen: IspConfig,
     ) {
         self.dispatch_full(key, source, name, sharpen);
     }
@@ -744,7 +765,7 @@ impl ImageService {
         key: ImgKey,
         source: ImageSource,
         name: &str,
-        sharpen: SharpenCfg,
+        sharpen: IspConfig,
         token: u64,
     ) {
         tracing::debug!("发起高清解码 {name}（源读）");
@@ -782,7 +803,7 @@ impl ImageService {
         key: ImgKey,
         input: FullInput,
         name: &str,
-        sharpen: SharpenCfg,
+        sharpen: IspConfig,
     ) {
         tracing::debug!(
             "发起高清解码 {name}（{}）",
@@ -1196,7 +1217,7 @@ impl ImageService {
             return false;
         };
         let factor = (self.ctx.pixels_per_point() as f64).max(1.0);
-        let rebuilt = finish_static(native, max_dim, false, factor, &SharpenCfg::OFF, 0)
+        let rebuilt = finish_static(native, max_dim, false, factor, &self.isp, 0)
             .ok()
             .and_then(|(d, _)| match d {
                 Decoded::Static(out) => Some(out),
@@ -1368,44 +1389,16 @@ pub(crate) const CONTRAST_STEP_MAX: i32 = 6;
 /// ±4 步即触属性边界——钳住防"OSD 倍率在涨画面却不再变化"
 pub(crate) const CONTRAST_STEP_MAX_MPV: i32 = 4;
 
-/// 步数 → 对比度斜率倍率（s = 1.25^n；OSD 与 LUT/mpv 换算共用）
-pub(crate) fn contrast_factor(n: i32) -> f64 {
-    1.25f64.powf(n as f64)
-}
-
-/// OSD 文案：步数 → 倍率显示（0 = 复位）
-pub(crate) fn contrast_label(n: i32) -> String {
-    if n == 0 {
-        "对比度 ×1.00（复位）".into()
-    } else {
-        format!("对比度 ×{:.2}", contrast_factor(n))
-    }
-}
-
-/// per-file 显示对比度 LUT（W/S 快捷键）：n = 步数（0 = 不调）。绕固定锚点
-/// 127.5 的线性映射 out = (v−127.5)×s + 127.5（s = 1.25^n），与 mpv contrast
-/// 属性同一条曲线（斜率 = 1 + c/100，c = 25n）：锚点不动——黑还是黑、白还是
-/// 白，无 gamma 提亮"黑位发灰"问题；s>1 增强（极部饱和裁剪是对比度预期
-/// 行为）、s<1 降低（向中灰收敛）。None = n==0（恒等——调用方跳过整帧
-/// 遍历，未调零成本）。探针读 natives 原图，不经 LUT（忠实存储原值语义，
-/// 与显示增益分离）
-pub(crate) fn contrast_lut(n: i32) -> Option<[u8; 256]> {
-    if n == 0 {
-        return None;
-    }
-    let s = 1.25f64.powf(n as f64);
-    let mut lut = [0u8; 256];
-    for (i, v) in lut.iter_mut().enumerate() {
-        *v = ((i as f64 - 127.5) * s + 127.5).round().clamp(0.0, 255.0) as u8;
-    }
-    Some(lut)
-}
+/// per-file 对比度标尺 / LUT：单一实现在 isp::rgb::contrast（pipe 末端站与
+/// imgview poll 上传期共用），此处 re-export 保持 UI 层调用路径不变
+pub(crate) use crate::isp::rgb::contrast::{contrast_label, contrast_lut};
 
 /// LUT 逐像素应用到 ColorImage（RGB 查表，alpha 不动）。O(像素) 单次遍历，
-/// 4K 图 ~10ms——W/S 按键重放在 UI 线程可接受
+/// 4K 图 ~10ms——W/S 按键重放在 UI 线程可接受。egui 类型桥接留在 imgview
+/// （isp 不依赖 egui）
 pub(crate) fn apply_contrast(img: &mut egui::ColorImage, lut: &[u8; 256]) {
     for px in &mut img.pixels {
-        // ColorImage 像素为非预乘 RGBA（from_rgba_unmultiplied 构造），
+        // ColorImage 像素为预乘 alpha（from_rgba_unmultiplied 构造），
         // 重建时保持 alpha 通道语义一致
         *px = egui::Color32::from_rgba_unmultiplied(
             lut[px.r() as usize],
@@ -1419,8 +1412,8 @@ pub(crate) fn apply_contrast(img: &mut egui::ColorImage, lut: &[u8; 256]) {
 /// 后台线程主体：读源 → 解码（gif/webp 逐帧）→ 尺寸适配 → RGBA。
 /// full=false 基础档（factor=ppp）/ true 高清档（factor=ppp×3），
 /// 两档策略见 resample；factor 由 ImageService 按屏幕 DPI 内部取值；
-/// sharpen = 高清档放大前观感增强配置（config image.image_full_sharpen*，
-/// 基础档传 [`SharpenCfg::OFF`]）
+/// sharpen = 高清档 ISP 参数快照（`cfg.isp`，热重载后新请求随消息走新值；
+/// 基础档测试传 [`IspConfig::OFF`]——尺寸编排不受开关控制）
 /// 返回 (结果, 原图保留)：原图仅基础档静态且满足 orig-lru 准入时带回
 ///（小图 native×factor ≤ max_dim 同预放大判据，或字节数 ≤ 单张准入
 /// native_limit_bytes = orig 预算/2），供 full 升级复用/像素探针/per-file
@@ -1433,7 +1426,7 @@ fn decode_image(
     full: bool,
     factor: f64,
     name: &str,
-    sharpen: &SharpenCfg,
+    sharpen: &IspConfig,
     native_limit_bytes: u64,
 ) -> Result<(Decoded, Option<image::DynamicImage>), String> {
     // 无方向覆盖的默认入口（单测与 full 档旧调用形态）
@@ -1472,7 +1465,7 @@ fn decode_image_bytes(
     max_dim: u32,
     full: bool,
     factor: f64,
-    sharpen: &SharpenCfg,
+    sharpen: &IspConfig,
     native_limit_bytes: u64,
     orient_override: Option<u8>,
 ) -> Result<(Decoded, Option<image::DynamicImage>, u8), String> {
@@ -1506,7 +1499,7 @@ fn decode_image_orient(
     full: bool,
     factor: f64,
     name: &str,
-    sharpen: &SharpenCfg,
+    sharpen: &IspConfig,
     native_limit_bytes: u64,
     orient_override: Option<u8>,
 ) -> Result<(Decoded, Option<image::DynamicImage>, u8), String> {
@@ -1523,7 +1516,7 @@ fn decode_any<R: BufRead + Seek>(
     full: bool,
     factor: f64,
     name: &str,
-    sharpen: &SharpenCfg,
+    sharpen: &IspConfig,
     native_limit_bytes: u64,
     orient: u8,
 ) -> Result<(Decoded, Option<image::DynamicImage>, u8), String> {
@@ -1599,42 +1592,90 @@ fn decode_any<R: BufRead + Seek>(
         if full { "full" } else { "lru" },
         out.size[0],
         out.size[1],
-        if full { sharpen.tag() } else { "" },
+        if full { sharpen.tag() } else { String::new() },
         t.elapsed().as_millis()
     );
     Ok((decoded, native, orient))
 }
 
-/// 静态图共享尾部：可选降噪+锐化（config image.image_full_sharpen*，仅高清
-/// 档，**放大前**在原图分辨率执行——把边缘坡度先变陡，Lanczos 插值保持
-/// 陡峭过渡，成本从放大后千万像素级降到原图级，见 [`sharpen_full`]）→
-/// 两档尺寸适配（见 [`resample`]）→ RGBA，并按 orig-lru 准入判据决定
-/// 是否保留原图（三个消费者：full 升级复用 / 像素探针 / per-file 对比度
-/// native 重建）。[`decode_any`] 与 RAW 预览拦截分支共用
+/// `DynamicImage` → RGB8 紧凑缓冲（剥 alpha；非 RGB8 先转 RGB8）
+fn rgb8_of(img: &image::DynamicImage) -> crate::isp::plane::Rgb8 {
+    let rgb = img.to_rgb8();
+    crate::isp::plane::Rgb8::new(rgb.width(), rgb.height(), rgb.into_raw())
+}
+
+/// RGB8 → egui ColorImage（非预乘 RGBA，alpha=255）
+fn color_image_rgb8(rgb: crate::isp::plane::Rgb8) -> egui::ColorImage {
+    let n = rgb.w as usize * rgb.h as usize;
+    let mut px = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = rgb.px(i);
+        px.push(egui::Color32::from_rgb(p[0], p[1], p[2]));
+    }
+    egui::ColorImage::new([rgb.w as usize, rgb.h as usize], px)
+}
+
+/// ISP pipe 执行（imgview 侧桥接）：&DynamicImage → Rgb8 → Frame → pipe →
+/// ColorImage。`tier` + `resize` 规格由调用方按档位组装。Err = pipe 为空
+/// （零增强零放大，调用方走原 color_image 路径省一次 Rgb8 往返）或执行失败
+fn run_isp(
+    img: &image::DynamicImage,
+    cfg: &IspConfig,
+    tier: Tier,
+    resize: Option<ResizeSpec>,
+) -> Result<egui::ColorImage, String> {
+    let pipe = crate::isp::build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, cfg, tier)?;
+    if pipe.is_empty() {
+        return Err(PIPE_EMPTY.to_string());
+    }
+    let mut frame = Frame::new(PixelData::Rgb8(rgb8_of(img)));
+    frame.resize = resize;
+    pipe.run(&mut frame, cfg)?;
+    match frame.take_px() {
+        PixelData::Rgb8(rgb) => Ok(color_image_rgb8(rgb)),
+        other => Err(format!("pipe 出口格式不符 {:?}", other.format())),
+    }
+}
+
+const PIPE_EMPTY: &str = "pipe 为空";
+
+/// 基础档尺寸策略 → (resize 规格, 是否走降采样兜底)：
+/// - 最长边 > MAX_TEX_DIM：降采样兜底（small=true，调用方 thumbnail）
+/// - native×factor ≤ max_dim 且 factor > 1：预放大 ×factor（cap = max_dim）
+/// - 否则原尺寸直进（spec=None → resize 站 skip）
+fn resample_spec(w: u32, h: u32, max_dim: u32, factor: f64) -> (Option<ResizeSpec>, bool) {
+    let longest = w.max(h);
+    if longest > MAX_TEX_DIM {
+        return (None, true);
+    }
+    if factor > 1.0 && (longest as f64 * factor).round() <= max_dim as f64 {
+        (
+            Some(ResizeSpec { factor, cap: max_dim, max_pixels: u64::MAX }),
+            false,
+        )
+    } else {
+        (None, false)
+    }
+}
+
+/// full 档 resize 规格（×factor 封顶 FULL_MAX_DIM + 像素预算）
+fn full_spec(factor: f64) -> ResizeSpec {
+    ResizeSpec { factor, cap: FULL_MAX_DIM, max_pixels: FULL_MAX_PIXELS }
+}
+
+/// 静态图共享尾部：两档尺寸适配 → RGBA，并按 orig-lru 准入判据决定是否保留
+/// 原图。**观感增强经 isp pipe**（架构设计 §23.5.1）：full 档跑完整链
+/// csc→denoise→sharpen→csc→resize→antiring；基础档只跑 resize（预放大节点，
+/// 无增强——"两次放大"的第一次）。[`decode_any`] 与 RAW 预览拦截分支共用
 fn finish_static(
     img: image::DynamicImage,
     max_dim: u32,
     full: bool,
     factor: f64,
-    sharpen: &SharpenCfg,
+    isp: &IspConfig,
     native_limit_bytes: u64,
 ) -> Result<(Decoded, Option<image::DynamicImage>), String> {
-    // shoot_v 边缘掩码暂存（sharpen_full 产出 → resample 后的 antiring_step
-    // 消费——两步夹着 resample，用局部 Option 中转）
-    let mut shoot_mask_holder = None;
-    // 观感增强入口判定：降噪独立于锐化开关（sharpen.on || denoise）——
-    // 全关时零开销直通
-    let img = if full && (sharpen.on || sharpen.denoise) {
-        let (enhanced, shoot_mask) = sharpen_full(img, sharpen);
-        shoot_mask_holder = shoot_mask;
-        enhanced
-    } else {
-        img
-    };
-    // 原图保留（仅基础档）：full=true 时原图即输入，无需缓存。
-    // 准入判据（任一满足）：① 小图（native×factor ≤ max_dim，同预放大
-    // 判据——×ppp 后仍小，驻留便宜）；② 字节数 ≤ 单张准入（orig 预算/2，
-    // budget 制：大图也驻留，服务探针/full 复用/对比度重建）
+    // 原图保留（仅基础档）：full=true 时原图即输入，无需缓存
     let native = if full {
         None
     } else {
@@ -1643,38 +1684,56 @@ fn finish_static(
         let fits_budget = native_limit_bytes > 0 && img.as_bytes().len() as u64 <= native_limit_bytes;
         (fits_tex || fits_budget).then(|| img.clone())
     };
-    // 防振铃源 rgba 提取（掩码存在的充要前提：antiring 开 + 锐化开 + 白边
-    // 抑制开——三者缺一掩码为 None，antiring_step 直通，src 提取也跳过）
-    let src_rgba = if full && sharpen.antiring && sharpen.on && sharpen.white_edge.is_some() {
-        Some(img.to_rgba8())
+    let (w, h) = (img.width(), img.height());
+    // 基础档：零增强（降噪/锐化/防振铃归 full 档）；resize 站按档位登记，
+    // 尺寸编排（×ppp 预放大）不受开关控制
+    let (tier, cfg, spec, thumb) = if full {
+        (Tier::Full, isp, Some(full_spec(factor)), false)
     } else {
-        None
+        let (spec, small) = resample_spec(w, h, max_dim, factor);
+        (Tier::Base, &IspConfig::OFF, spec, small)
     };
-    let out = resample(img, max_dim, full, factor);
-    let out = antiring_step(src_rgba, shoot_mask_holder.take(), out);
-    Ok((Decoded::Static(color_image(out)), native))
+    let out = if thumb {
+        // 病态图（>8192）降采样兜底：image crate thumbnail（mipmap 友好）
+        Err("病态图降采样兜底".into())
+    } else {
+        run_isp(&img, cfg, tier, spec)
+    };
+    let out = match out {
+        Ok(ci) => Decoded::Static(ci),
+        Err(reason) => {
+            if reason != PIPE_EMPTY && !reason.contains("兜底") {
+                tracing::error!("isp pipe [{tier:?}] 失败，回退原路径: {reason}");
+            }
+            // pipe 为空 = 基础档无预放大（原尺寸直进）/ 病态图降采样
+            Decoded::Static(color_image(if thumb {
+                thumbnail_cap(img, MAX_TEX_DIM)
+            } else {
+                img
+            }))
+        }
+    };
+    if let Decoded::Static(o) = &out {
+        tracing::debug!(
+            "isp[{tier:?}] native_size={w}x{h} out_size={}x{}{}",
+            o.size[0],
+            o.size[1],
+            if full { isp.tag() } else { String::new() }
+        );
+    }
+    Ok((out, native))
 }
 
-/// full 槽构建（原图缓存命中路径，免读源）：可选降噪+锐化（原图分辨率）
-/// → ×factor Lanczos 上采样（clamp + 像素预算）→ 防振铃 → RGBA。
-/// 与解码路径的 finish_static 同语义（含耗时打印，缓存命中路径同样可见）
-fn build_full(img: image::DynamicImage, factor: f64, sharpen: &SharpenCfg) -> egui::ColorImage {
-    let (img, shoot_mask) = if sharpen.on || sharpen.denoise {
-        let (enhanced, mask) = sharpen_full(img, sharpen);
-        (enhanced, mask)
-    } else {
-        (img, None)
-    };
-    // 防振铃源 rgba 提取（掩码存在前提同 finish_static：antiring + 锐化 +
-    // 白边抑制三者齐备，否则 antiring_step 直通且免拷贝）
-    let src_rgba = if sharpen.antiring && sharpen.on && sharpen.white_edge.is_some() {
-        Some(img.to_rgba8())
-    } else {
-        None
-    };
-    let out = resample(img, FULL_MAX_DIM, true, factor);
-    let out = antiring_step(src_rgba, shoot_mask, out);
-    color_image(out)
+/// full 槽构建（原图缓存命中路径，免读源）：完整 isp 链
+/// （原图分辨率增强 → ×factor Lanczos → 防振铃）→ RGBA
+fn build_full(img: image::DynamicImage, factor: f64, isp: &IspConfig) -> egui::ColorImage {
+    match run_isp(&img, isp, Tier::Full, Some(full_spec(factor))) {
+        Ok(ci) => ci,
+        Err(e) => {
+            tracing::error!("full 档 isp pipe 失败，回退 Lanczos 直放大: {e}");
+            color_image(upscale(img, factor, FULL_MAX_DIM))
+        }
+    }
 }
 
 /// 相机 RAW 家族扩展名（Sony ARW 家族 + Nikon NEF 家族），与 config
@@ -1767,237 +1826,21 @@ fn anim_delay(d: image::Delay) -> Duration {
     }
 }
 
-/// 尺寸适配（静图两档，尺寸命名：native_size 原图 / lru_size 基础纹理
-/// / full_size full 槽纹理）：
-/// - 病态兜底（基础档共用）：最长边 > MAX_TEX_DIM(8192) 一律降采样，
-///   防 30000×30000 级病图撑爆显存（LRU 全驻）
-/// - 基础档（full=false，LRU 缓存纹理）：阈值型——native×factor ≤
-///   max_dim 才 Lanczos ×factor 预放大（factor=ppp：翻页即 100% 密度
-///   直出，不再"先糊后锐"换画）；×factor 超限的原尺寸直进（超大图
-///   纹理密度已足，深放大交给 GPU 双线性，免降采样损失与秒级重采样）
-/// - 高清档（full=true，full 单槽）：clamp 型——无条件 Lanczos ×factor
-///   封顶 FULL_MAX_DIM(12288) + 像素预算 FULL_MAX_PIXELS（factor=ppp×3；
-///   native ≤ image_max_dim 资格由调用方保证，从原图（缓存/二次解码）
-///   构建，绝不在已放大的纹理上级联再放大）
-fn resample(
-    img: image::DynamicImage,
-    max_dim: u32,
-    full: bool,
-    factor: f64,
-) -> image::DynamicImage {
+/// Lanczos3 ×factor 等比上采样（isp::resize_rgb8 同核：fast_image_resize SIMD
+/// U8x3 直入直出；目标尺寸 = isp::target_size 封顶 cap + 像素预算）。
+/// 本函数只做 DynamicImage 包装转换——pipe 失败兜底路径用，正常路径走
+/// isp::Resize 站
+fn upscale(img: image::DynamicImage, factor: f64, cap: u32) -> image::DynamicImage {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return img;
     }
-    let longest = w.max(h);
-    if !full {
-        // 病态兜底（基础档）：LRU 全驻显存，8192²×4B=256MB 封顶
-        if longest > MAX_TEX_DIM {
-            return thumbnail_cap(img, MAX_TEX_DIM);
-        }
-        // 阈值型：放大后不超 max_dim 才升（×factor 全图等比，最长边
-        // 判定即可），超限原尺寸直进
-        if (longest as f64 * factor).round() <= max_dim as f64 {
-            upscale(img, factor, max_dim)
-        } else {
-            img
-        }
-    } else {
-        // clamp 型：无条件 ×factor、封顶 FULL_MAX_DIM + 像素预算
-        //（upscale 内二次封顶；病态超大图理论上到不了这，防御性 clamp）
-        upscale(img, factor, FULL_MAX_DIM)
-    }
-}
-
-/// Lanczos3 ×factor 等比上采样（fast_image_resize SIMD 实现）、最长边封顶
-/// cap + 总像素预算（按最长边等比缩，触顶/超预算不畸变——逐边独立 clamp
-/// 会让非方形图比例失调；尺寸不变时原样返回）
-fn upscale(img: image::DynamicImage, factor: f64, cap: u32) -> image::DynamicImage {
-    let (w, h) = (img.width(), img.height());
-    let longest = w.max(h);
-    // 目标最长边：×factor 后封顶 cap（≥1 防零图/极端 factor 归零）
-    let target = ((longest as f64 * factor).round() as u32).min(cap).max(1);
-    let scale = target as f64 / longest as f64;
-    let mut nw = ((w as f64 * scale).round() as u32).max(1);
-    let mut nh = ((h as f64 * scale).round() as u32).max(1);
-    // 像素预算二次封顶：正方形极端图（12288²≈151MP）等比缩回预算内。
-    // floor 取整：round 可使整数乘积反超预算（如 11181×8944≈100.003MP），
-    // floor(a)·floor(b) ≤ a·b = 预算恒成立
-    let pixels = nw as u64 * nh as u64;
-    if pixels > FULL_MAX_PIXELS {
-        let s = (FULL_MAX_PIXELS as f64 / pixels as f64).sqrt();
-        nw = ((nw as f64 * s).floor() as u32).max(1);
-        nh = ((nh as f64 * s).floor() as u32).max(1);
-    }
-    if nw != w || nh != h {
-        fir_resize(img, nw, nh)
-    } else {
-        img
-    }
-}
-
-/// fast_image_resize Lanczos3（SSE4/AVX2 SIMD）：RGBA8 直入直出。与 image
-/// crate 的 FilterType::Lanczos3 同一卷积核，纯提速不动画质（33MP 级
-/// ~600ms → ~80ms）。into_rgba8 零拷贝进源缓冲；尺寸/缓冲自洽性由调用方
-/// 保证，违例 expect panic 由 worker 线程 catch_unwind 兜成 Failed
-fn fir_resize(img: image::DynamicImage, nw: u32, nh: u32) -> image::DynamicImage {
-    use fast_image_resize as fir;
-    let rgba = img.into_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
-    let src = fir::images::Image::from_vec_u8(w, h, rgba.into_raw(), fir::PixelType::U8x4)
-        .expect("源缓冲与尺寸自洽");
-    let mut dst = fir::images::Image::new(nw, nh, fir::PixelType::U8x4);
-    let mut resizer = fir::Resizer::new();
-    let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3));
-    resizer
-        .resize(&src, &mut dst, &options)
-        .expect("目标尺寸有效");
-    image::DynamicImage::ImageRgba8(
-        image::RgbaImage::from_raw(nw, nh, dst.into_vec()).expect("目标缓冲与尺寸自洽"),
+    let rgb = img.to_rgb8();
+    let src = crate::isp::plane::Rgb8::new(w, h, rgb.into_raw());
+    let out = crate::isp::resize_rgb8(&src, factor, cap, FULL_MAX_PIXELS);
+    image::DynamicImage::ImageRgb8(
+        image::RgbImage::from_raw(out.w, out.h, out.data).expect("目标缓冲与尺寸自洽"),
     )
-}
-
-/// 防振铃包装：resample 输出原地 clamp（full 放大档专属）。
-/// 两个前置缺失其一即直通（零开销）：①源 rgba 未提取（antiring 关）
-/// ②shoot_v 边缘掩码缺失（锐化关/白边抑制关——防振铃依赖锐化链产出的
-/// 同一份边缘检测结果做定向，不独立重扫）。独立计时打印——finish_static
-/// 解码路径与 build_full 缓存命中路径都走这里，两链路耗时均可见
-fn antiring_step(
-    src_rgba: Option<image::RgbaImage>,
-    shoot_mask: Option<image::GrayImage>,
-    out: image::DynamicImage,
-) -> image::DynamicImage {
-    let (Some(src), Some(mask)) = (src_rgba, shoot_mask) else {
-        return out;
-    };
-    let t = std::time::Instant::now();
-    // full 路径 resample 恒产 ImageRgba8（fir_resize），原地改免二次拷贝
-    let mut rgba = match out {
-        image::DynamicImage::ImageRgba8(rgba) => rgba,
-        other => other.to_rgba8(),
-    };
-    antiring(&src, &mut rgba, &mask);
-    tracing::info!("防振铃耗时: {:.0}ms", t.elapsed().as_secs_f64() * 1000.0);
-    image::DynamicImage::ImageRgba8(rgba)
-}
-
-/// 强边阈值：shoot_v ≥ 此值的源像素（±1 邻域 cell）才参与防振铃——振铃
-/// 幅度 ∝ 边缘对比度，弱边（shoot_v 小）振铃本就 ≤2 级无需处理；强边
-/// 像素占比通常 ~5-15%，**边缘定向**把源侧统计与输出侧扫描都收敛到边缘
-/// 邻域（shoot_v 图来自锐化链 [`sharpen_step`]，边缘定位零重复扫描）
-const SHOOT_RING_THRESHOLD: u8 = 32;
-
-/// anti-ringing（Lanczos 负瓣振铃抑制，放大后处理，**边缘定向**）：把
-/// 输出像素 clamp 回源对应 cell 的逐通道 min/max。
-///
-/// 原理：放大锐度 = 源边缘过渡等比保持，是**域内**属性；振铃 = 负瓣加权
-/// 和越过源邻域值域的过冲/欠冲（Gibbs），是**域外**属性——越界值在源图中
-/// 不存在，必为插值伪像。clamp 对域内像素恒等映射（边缘过渡/细纹理/
-/// 1px 亮线极值全部不动），只剪伪像，锐度无损（mpv zscale antiring 同思路）。
-///
-/// 实现：shoot_v 掩码标出强边源像素（振铃只发生在强边旁），±1 膨胀为
-/// 标记 cell 集——源侧只对标记 cell 统计 3×3 逐通道 min/max（3×3 恰覆盖
-/// tap 近邻：线性渐变等合法插值输出严格落在值域内，2×2 会因取整噪声
-/// ±1 级误伤），输出侧无标记行整行跳过（O(1) 行和检查）、行内未标记
-/// cell 跳过，仅边缘邻域做 6 次比较、越界罕见才 clamp。O(边缘区) 而非
-/// O(全图)，热路径零分配
-fn antiring(src: &image::RgbaImage, out: &mut image::RgbaImage, shoot_mask: &image::GrayImage) {
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (ow, oh) = (out.width() as usize, out.height() as usize);
-    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
-        return;
-    }
-    // 标记 cell 表（shoot_v≥阈值 的 ±1 膨胀）+ 每源行标记数（输出侧行级
-    // O(1) 快速跳过）
-    let mv = shoot_mask.as_raw();
-    let mut marked = vec![0u8; sw * sh];
-    let mut rowsum = vec![0u32; sh];
-    for sy in 0..sh {
-        for sx in 0..sw {
-            if mv[sy * sw + sx] >= SHOOT_RING_THRESHOLD {
-                for dy in sy.saturating_sub(1)..=(sy + 1).min(sh - 1) {
-                    for dx in sx.saturating_sub(1)..=(sx + 1).min(sw - 1) {
-                        let i = dy * sw + dx;
-                        if marked[i] == 0 {
-                            marked[i] = 1;
-                            rowsum[dy] += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 源侧标记 cell 的 3×3 逐通道 min/max（图界 clamp；cmin/cmax 全尺寸
-    // 分配但仅标记 cell 被填写，未标记 cell 输出侧不扫不碰）
-    let mut cmin = vec![255u8; sw * sh * 3];
-    let mut cmax = vec![0u8; sw * sh * 3];
-    for sy in 0..sh {
-        if rowsum[sy] == 0 {
-            continue;
-        }
-        let y0 = sy.saturating_sub(1);
-        let y1 = (sy + 1).min(sh - 1);
-        for sx in 0..sw {
-            if marked[sy * sw + sx] == 0 {
-                continue;
-            }
-            let x0 = sx.saturating_sub(1);
-            let x1 = (sx + 1).min(sw - 1);
-            let mut mn = [255u8; 3];
-            let mut mx = [0u8; 3];
-            for ny in y0..=y1 {
-                for nx in x0..=x1 {
-                    let p = src[(nx as u32, ny as u32)];
-                    for c in 0..3 {
-                        mn[c] = mn[c].min(p[c]);
-                        mx[c] = mx[c].max(p[c]);
-                    }
-                }
-            }
-            let base = (sy * sw + sx) * 3;
-            cmin[base..base + 3].copy_from_slice(&mn);
-            cmax[base..base + 3].copy_from_slice(&mx);
-        }
-    }
-    let inv_x = sw as f64 / ow as f64;
-    let inv_y = sh as f64 / oh as f64;
-    // 列映射预计算（ow 项，全部输出行共享）：热路径免逐像素 f64 反算
-    let sx_map: Vec<usize> = (0..ow)
-        .map(|ox| (((ox as f64 + 0.5) * inv_x) as usize).min(sw - 1))
-        .collect();
-    let all: &mut [u8] = out; // ImageBuffer DerefMut 直出原始字节（RGBA8 交错的 4 字节/像素）
-    for oy in 0..oh {
-        let syrow = (((oy as f64 + 0.5) * inv_y) as usize).min(sh - 1);
-        if rowsum[syrow] == 0 {
-            continue; // 本输出行对应的源行无任何标记 cell，整行免扫
-        }
-        let sy = syrow * sw * 3;
-        let row = &mut all[oy * ow * 4..(oy + 1) * ow * 4];
-        // 行内按 cell 分组：min/max 每 cell 只 load 一次，其输出列区间连续
-        // 直跑（免逐像素随机 load 与 get_pixel_mut 边界检查）；alpha 直通
-        let mut ox = 0;
-        while ox < ow {
-            let sx = sx_map[ox];
-            let end = ox + sx_map[ox..].iter().take_while(|&&s| s == sx).count();
-            if marked[syrow * sw + sx] == 0 {
-                ox = end;
-                continue; // 未标记 cell 不碰（平坦/纹理区，无振铃）
-            }
-            let ci = sy + sx * 3;
-            let (mn0, mn1, mn2) = (cmin[ci], cmin[ci + 1], cmin[ci + 2]);
-            let (mx0, mx1, mx2) = (cmax[ci], cmax[ci + 1], cmax[ci + 2]);
-            for q in row[ox * 4..end * 4].chunks_exact_mut(4) {
-                let (r, g, b) = (q[0], q[1], q[2]);
-                if r < mn0 || r > mx0 || g < mn1 || g > mx1 || b < mn2 || b > mx2 {
-                    q[0] = r.clamp(mn0, mx0);
-                    q[1] = g.clamp(mn1, mx1);
-                    q[2] = b.clamp(mn2, mx2);
-                }
-            }
-            ox = end;
-        }
-    }
 }
 
 /// 等比降到 cap 内（快速 box 采样，缩小超一倍时 mipmap 消摩尔纹）
@@ -2011,750 +1854,6 @@ fn thumbnail_cap(img: image::DynamicImage, cap: u32) -> image::DynamicImage {
     let nw = ((w as f64 * scale).round() as u32).max(1);
     let nh = ((h as f64 * scale).round() as u32).max(1);
     img.thumbnail(nw, nh)
-}
-
-/// 高清档锐化配置（config.ui 透传，放大前在原图分辨率执行）。
-/// 独立结构贯穿 decode 链（decode_image/finish_static/build_full），
-/// 基础档与测试传 [`SharpenCfg::OFF`]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SharpenCfg {
-    /// 总开关（config image_full_sharpen，默认开）
-    pub on: bool,
-    /// unsharp 强度（config image_full_sharpen_amount，0~2，默认 0.5）：
-    /// out = px + amount×(px − blur(px))，越大边缘越脆、光晕与噪点放大越重
-    pub amount: f32,
-    /// unsharp 半径 σ 像素（config image_full_sharpen_sigma，0.1~4，默认
-    /// 1.5）：调大只增强中大尺度边缘（σ 级以下的像素噪点被模糊项抹掉、
-    /// 差值趋零），天然抗噪点放大，代价是锐化"颗粒感"变"体积感"
-    pub sigma: f32,
-    /// 白边抑制曲线查表（config image_full_sharpen_white_edge_curve 折点
-    /// 分段线性插值预计算，None = 关闭）：逐点 3×3/5×5/7×7 多尺度亮度方差
-    /// 按 shoot.c mode 0 整数组合出 shoot_v ∈ 0..255 标记孤立强边（halo
-    /// 源），其正向增强乘 ratio = LUT[shoot_v]——shoot_v 小 ratio≈1（细
-    /// 纹理锐度全额保留），到压制拐点后渐进衰减。曲线比单斜率直线观感好
-    /// （用户实测直线低段压太多）：低段平缓、强边段陡降；shoot_v 只有
-    /// 256 个可能值，任何曲线运行时都收敛为 256 项查表（1 load + 1 add），
-    /// 形状自由度零性能代价。ratio 只乘在 d>0 上（亮侧白晕），暗侧压暗
-    /// 不受影响
-    pub white_edge: Option<[f32; 256]>,
-    /// shoot 敏感度增益（config image_full_sharpen_white_edge_gain，默认
-    /// 1.0，clamp [1,1024]）：乘在跨尺度方差差（方向保留，不取 abs）上再
-    /// 组合 shoot_v。缓坡等边缘的方差差量级小、落在 0..255 低段——增益
-    /// 线性展宽，让曲线拐点对得上
-    pub shoot_gain: f32,
-    /// shoot flank 带外扩半径（config image_full_sharpen_white_edge_dilate，
-    /// 0~4 默认 1，0 = 关）：方向保留的方差差响应呈"高亮带在真边缘外侧
-    /// 1~2px"——max 膨胀外扩（1 = 外扩 1px）覆盖真边缘线本身；dump/ratio/
-    /// 防振铃掩码都吃外扩后值（所见即所得）
-    pub shoot_dilate: u32,
-    /// 锐化前保边降噪（config image_full_denoise，默认开）：先压平坦区噪点
-    /// 再 unsharp，算法由 [`DenoiseAlgo`] 切换（双边 3×3 / 导向滤波）
-    pub denoise: bool,
-    /// 降噪算法（config image_full_denoise_algo，非法值回退导向并 WARN）
-    pub algo: DenoiseAlgo,
-    /// 双边降噪颜色容忍度 σc（0~100 亮度级，config image_full_bilateral_strength，
-    /// 默认 10，仅 Bilateral 生效）：亮度差小于它的邻点参与平均。越大涂抹越重
-    /// （皮肤渐变等弱纹理也被抹掉）、噪点压得越净；越小边缘/毛孔越保，残留
-    /// 噪点越多。涂抹感重 → 调小（8~15）；噪点残留 → 调大（25~50）
-    pub bilateral_strength: f32,
-    /// 导向降噪结构容忍度（0~100 亮度级，config image_full_guided_strength，
-    /// 默认 5，仅 Guided 生效）：内部换算 ε = D²，方差 ≪ ε 被平均（压噪）、
-    /// ≫ ε 原值保留（边缘/渐变）——与双边 σc 同量纲，同值可比
-    pub guided_strength: f32,
-    /// 导向滤波窗口半径（1~8，config image_full_guided_radius，默认 1 = 3×3，
-    /// 仅 Guided 生效）：越大降噪越强、弱纹理抹除也越强
-    pub guided_radius: u32,
-    /// debug：锐化 dump shoot 边缘图（config image_full_sharpen_dump_shoot，
-    /// 默认关）——shoot_v 直出灰度 bmp 到缓存目录 debug/ 下，验证强边检测
-    /// 是否正确
-    pub dump_shoot: bool,
-    /// debug：锐化 dump 白边抑制曲线查表（config
-    /// image_full_sharpen_dump_curve，默认关）——256 行 shoot_v→ratio 文本
-    /// 到缓存目录 debug/ 下，验证折点插值生效
-    pub dump_curve: bool,
-    /// debug：锐化 dump 前后 Y 通道（config image_full_sharpen_dump_y，
-    /// 默认关）——sharpen_y_before.bmp（锐化输入，降噪后）/
-    /// sharpen_y_after.bmp（锐化输出）两张 8bit 灰度 bmp，逐点核对锐化在
-    /// 亮度上做了什么
-    pub dump_y: bool,
-    /// debug：锐化 dump shoot 白边抑制前后增强量（config
-    /// image_full_sharpen_dump_enhance，默认关）——sharpen_delta_before.bmp
-    /// （未抑制增强量 amount×d）/ sharpen_delta_after.bmp（抑制后增强量
-    /// amount×d×ratio）两张 8bit 灰度 bmp，差异值有正有负**整体 +128 偏移**
-    /// （128 = 零点增强），两图相减即白边抑制实际削掉的量
-    pub dump_enhance: bool,
-    /// 防振铃（config image_full_antiring，默认开）：Lanczos3 负瓣在强边
-    /// 两侧产生越出源邻域值域的过冲/欠冲（Gibbs 振铃，×4.5 放大后白线/
-    /// 暗线，与 unsharp 白边同向叠加——shoot 治的是放大前、这个治放大时）。
-    /// 输出像素 clamp 回源对应 cell 的逐通道 min/max——**域内合法信号
-    /// （边缘过渡/细纹理/1px 亮线）恒等映射不动**（锐度是域内属性），越界
-    /// 值在源图中不存在必为插值伪像（域外属性），数学上正交不伤锐度
-    /// （mpv zscale antiring / FFmpeg 同款思路）。仅放大档（full）生效，
-    /// 缩小不处理；独立计时打印
-    pub antiring: bool,
-}
-
-/// 高清档降噪算法（config image_full_denoise_algo："bilateral"/"guided"）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum DenoiseAlgo {
-    /// 导向滤波：按结构方差区分"平坦"与"渐变"（He et al. 2010 self-guided），
-    /// 噪点压掉而弱纹理/过渡带保留，锯齿感最弱、暗部渐变无分层；O(1)/px
-    /// 无 exp，代价是临时内存多于双边（~4 个亮度缓冲）。A/B 实测默认档
-    #[default]
-    Guided,
-    /// 3×3 双边滤波：按亮度差定权重，孤立强噪点抑制更狠（权重直接压零）、
-    /// 眼部更锐；渐进弱纹理（皮肤渐变、头发过渡带）会被吸干 → 涂抹感、
-    /// 深放大锯齿，大 σ 锐化下暗部投影可能分层（小窗口平滑弱，量化台阶
-    /// 残留被拉开）
-    Bilateral,
-}
-
-impl DenoiseAlgo {
-    /// config 字符串解析：trim + 大小写不敏感；非法值回退导向（默认算法）
-    /// 并返回 false（调用方 WARN，不静默）
-    pub fn parse(s: &str) -> (Self, bool) {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "guided" => (Self::Guided, true),
-            "bilateral" => (Self::Bilateral, true),
-            _ => (Self::Guided, false),
-        }
-    }
-}
-
-impl SharpenCfg {
-    /// config [image] 段 → 观感增强配置（panels 两处组装点收敛到此；algo 非法
-    /// 值 WARN 回退导向，不静默）
-    pub fn from_cfg(img: &crate::config::ImageConfig) -> Self {
-        let (algo, ok) = DenoiseAlgo::parse(&img.image_full_denoise_algo);
-        if !ok {
-            tracing::warn!(
-                "image_full_denoise_algo = {:?} 无效（仅 bilateral/guided），回退导向",
-                img.image_full_denoise_algo
-            );
-        }
-        let (white_edge, ok) = parse_white_edge_curve(&img.image_full_sharpen_white_edge_curve);
-        if !ok {
-            tracing::warn!(
-                "image_full_sharpen_white_edge_curve 折点非法（需 x∈(0,255] 严格递增、y∈[0,1]），回退默认曲线"
-            );
-        }
-        Self {
-            on: img.image_full_sharpen,
-            amount: img.image_full_sharpen_amount,
-            sigma: img.image_full_sharpen_sigma,
-            white_edge,
-            shoot_gain: img.image_full_sharpen_white_edge_gain.clamp(1.0, 1024.0),
-            shoot_dilate: img.image_full_sharpen_white_edge_dilate.clamp(0, 4),
-            denoise: img.image_full_denoise,
-            algo,
-            bilateral_strength: img.image_full_bilateral_strength,
-            guided_strength: img.image_full_guided_strength,
-            guided_radius: img.image_full_guided_radius,
-            dump_shoot: img.image_full_sharpen_dump_shoot,
-            dump_curve: img.image_full_sharpen_dump_curve,
-            dump_y: img.image_full_sharpen_dump_y,
-            dump_enhance: img.image_full_sharpen_dump_enhance,
-            antiring: img.image_full_antiring,
-        }
-    }
-
-    /// 关闭档（基础档解码/测试用）
-    pub const OFF: Self = Self {
-        on: false,
-        amount: 0.0,
-        sigma: 0.0,
-        white_edge: None,
-        shoot_gain: 1.0,
-        shoot_dilate: 1,
-        denoise: false,
-        algo: DenoiseAlgo::Bilateral,
-        bilateral_strength: 0.0,
-        guided_strength: 0.0,
-        guided_radius: 0,
-        dump_shoot: false,
-        dump_curve: false,
-        dump_y: false,
-        dump_enhance: false,
-        antiring: false,
-    };
-
-    /// 降噪/锐化的日志标记（空 = 全关；降噪独立于锐化开关生效，组合四种
-    /// 全覆盖；降噪带算法名，A/B 对比时看日志即可分辨本次解码走了哪条链）
-    fn tag(&self) -> &'static str {
-        match (self.denoise, self.on) {
-            (true, true) => match self.algo {
-                DenoiseAlgo::Bilateral => " 降噪[双边]+锐化",
-                DenoiseAlgo::Guided => " 降噪[导向]+锐化",
-            },
-            (true, false) => match self.algo {
-                DenoiseAlgo::Bilateral => " 降噪[双边]",
-                DenoiseAlgo::Guided => " 降噪[导向]",
-            },
-            (false, true) => " 锐化",
-            (false, false) => "",
-        }
-    }
-}
-
-/// debug dump 目录（缓存目录，panels 组装解码参数时 set 一次；OnceLock
-/// 全局量同 [`crate::vfs::set_codepage`] 先例——dump 路径不进 SharpenCfg
-/// 以保住其 Copy derive，worker 线程 dump 时读取）
-static DUMP_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// 设置 debug dump 落盘目录（缓存目录下 debug/ 子目录，dump 文件固定名覆盖）
-pub fn set_dump_dir(dir: &std::path::Path) {
-    let _ = DUMP_DIR.set(dir.join("debug"));
-}
-
-/// debug dump 路径（未 set_dump_dir 或建目录失败返回 None，dump 静默跳过
-/// ——debug 功能不影响正常解码）
-fn dump_path(name: &str) -> Option<std::path::PathBuf> {
-    let dir = DUMP_DIR.get()?;
-    std::fs::create_dir_all(dir).ok()?;
-    Some(dir.join(name))
-}
-
-/// 高清档观感增强链（仅高清档，config image.image_full_sharpen*，默认
-/// 开+0.5+1.5）：**YUV 域处理**——解码输出 RGB8 先提取 Y 平面（Rec.601，
-/// 与 shoot 方差检测同一定义），可选降噪（算法 [`DenoiseAlgo`] 切换）与
-/// unsharp 锐化都只作用于 Y；Δ = 处理后Y − 原Y 等量加回 R/G/B——YUV→RGB
-/// 是线性变换，纯 Y 变化 Δ 的逆变换恰为三通道各加 Δ（U/V 不动），数学上
-/// 等价于"YUV444 域只改 Y 再转回 RGB"，免物化 U/V 平面。收益：无彩色镶边
-/// （色度不锐化不降噪）、blur 只跑 1 通道（锐化步骤提速 ~2/3）。
-/// **放大前在原图分辨率**
-/// 执行：先把边缘坡度变陡，Lanczos 插值按比例保持陡峭过渡，观感近似
-/// "放大后锐化"而成本从放大后千万像素级（~400ms 高斯模糊）降到原图级
-/// （2K 图降噪+锐化 ~50ms，被 74MP Lanczos 主耗时掩盖）。实测锐化对深
-/// 放大观感增益明显（用户确认默认开）；噪点同步放大由前置降噪对冲。
-/// **降噪独立于锐化开关**（image_full_denoise 单独生效，锐化关不连带关
-/// 降噪）；两步分别计耗时打日志（tracing info）。行为注记：降噪变为显式
-/// Y 域——导向滤波语义不变（本来就只改亮度），双边不再顺带平滑色度
-/// （彩色噪点保留，YUV 域语义的正确行为）。
-/// 强边白晕由 **shoot 白边抑制**（[`sharpen_step`] 内 [`shoot_ratios`]，
-/// 多尺度方差 → 只压正向增强）处理，曲线为空（None）关闭。仅 RGB，alpha
-/// 直通。O(n) 后台线程执行。返回 (增强图, shoot_v 边缘掩码)——掩码供
-/// 防振铃边缘定向复用（同一份边缘检测结果，避免对放大后大图的重复扫描）
-fn sharpen_full(
-    img: image::DynamicImage,
-    cfg: &SharpenCfg,
-) -> (image::DynamicImage, Option<image::GrayImage>) {
-    let mut rgba = img.to_rgba8();
-    // Y 平面：y0 = 原始亮度（Δ 基准），y = 增强链工作平面
-    let y0 = luma_plane(&rgba);
-    let mut y = y0.clone();
-    // 降噪与锐化两步独立计时：相互遮掩时看日志拆分定位
-    let denoise_ms = denoise_step(&mut y, cfg).map(|d| d.as_millis());
-    let (sharpen_ms, shoot_mask) = sharpen_step(&mut y, cfg);
-    let sharpen_ms = sharpen_ms.map(|d| d.as_millis());
-    match (denoise_ms, sharpen_ms) {
-        (Some(dn), Some(sh)) => {
-            tracing::info!("观感增强耗时: 降噪[{:?}] {dn}ms + 锐化 {sh}ms", cfg.algo)
-        }
-        (Some(dn), None) => {
-            tracing::info!("观感增强耗时: 降噪[{:?}] {dn}ms（锐化关）", cfg.algo)
-        }
-        (None, Some(sh)) => tracing::info!("观感增强耗时: 锐化 {sh}ms（降噪关）"),
-        (None, None) => {}
-    }
-    // Δ = 处理后Y − 原Y 等量加回 RGB（纯 Y 变化的精确逆变换，色度原样保留；
-    // 逐通道 clamp——亮度钳制与通道钳制在 ±1 舍入级内等价）
-    for (p, (yn, yo)) in rgba.pixels_mut().zip(y.pixels().zip(y0.pixels())) {
-        let delta = f32::from(yn[0]) - f32::from(yo[0]);
-        if delta != 0.0 {
-            for c in 0..3 {
-                p[c] = (f32::from(p[c]) + delta).clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    (image::DynamicImage::ImageRgba8(rgba), shoot_mask)
-}
-
-/// Rec.601 亮度平面提取（u8 取整，与 [`shoot_ratios`] 积分图亮度同一定义）
-fn luma_plane(rgba: &image::RgbaImage) -> image::GrayImage {
-    image::GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let p = rgba[(x, y)];
-        let l =
-            (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114 + 500) / 1000;
-        image::Luma([l as u8])
-    })
-}
-
-/// 降噪步骤（独立于锐化开关生效）：算法 [`DenoiseAlgo`] 切换，作用于 Y
-/// 平面（YUV 域语义：色度不被降噪，None = 关闭）
-fn denoise_step(y: &mut image::GrayImage, cfg: &SharpenCfg) -> Option<std::time::Duration> {
-    if !cfg.denoise {
-        return None;
-    }
-    let t = std::time::Instant::now();
-    *y = match cfg.algo {
-        DenoiseAlgo::Bilateral => bilateral_3x3(y, cfg.bilateral_strength.clamp(0.1, 100.0)),
-        DenoiseAlgo::Guided => guided_denoise(y, cfg.guided_strength, cfg.guided_radius),
-    };
-    Some(t.elapsed())
-}
-
-/// 锐化步骤（Y 平面 unsharp + shoot 白边抑制 + debug dump）：
-/// (None, _) = 关闭；Some 掩码 = shoot_v 边缘图（防振铃定向 + debug dump
-/// 共用，need_shoot = dump_shoot || antiring 时才产出）
-fn sharpen_step(
-    y: &mut image::GrayImage,
-    cfg: &SharpenCfg,
-) -> (Option<std::time::Duration>, Option<image::GrayImage>) {
-    if !cfg.on {
-        return (None, None);
-    }
-    let t = std::time::Instant::now();
-    // debug dump 曲线查表（在算出本次实际使用的 LUT 后落盘，验证折点插值）
-    if cfg.dump_curve {
-        if let Some(lut) = &cfg.white_edge {
-            dump_curve_txt(lut);
-        }
-    }
-    let amount = cfg.amount.clamp(0.0, 2.0);
-    let sigma = cfg.sigma.clamp(0.1, 4.0);
-    // 白边抑制（shoot，见 [`shoot_ratios`]）：逐点多尺度方差标出孤立强边
-    // （halo 源），其正向增强按曲线 LUT[shoot_v] 衰减。取代旧 ±20 过冲钳制
-    // ——钳差值把强边锐感一起削平（用户实测无感弃用）；ratio 只乘在 d>0
-    // （亮侧白晕），负向压暗与细纹理（shoot_v≈0，ratio≈1）全额保留。
-    // curve 空（None）关闭（省方差计算）。shoot_v 图同时是防振铃的边缘
-    // 定向掩码——锐化与防振铃共用同一份边缘检测结果，不重复扫描
-    let need_shoot = cfg.dump_shoot || cfg.antiring;
-    let (ratios, shoot_img) = match &cfg.white_edge {
-        Some(lut) => shoot_ratios(y, lut, cfg.shoot_gain, cfg.shoot_dilate, need_shoot),
-        None => (Vec::new(), None),
-    };
-    // debug dump shoot 边缘图（shoot_v 直出灰度，白 = 强边、黑 = 细纹理）
-    if let Some(g) = &shoot_img {
-        dump_gray_bmp(g, "sharpen_shoot_dump.bmp", "锐化 shoot 边缘图");
-    }
-    // debug dump 锐化输入 Y（降噪后）
-    if cfg.dump_y {
-        dump_gray_bmp(y, "sharpen_y_before.bmp", "锐化输入 Y");
-    }
-    let blurred = image::imageops::blur(y, sigma);
-    // debug dump 缓冲：增强量差异值（8bit 有符号 → **+128 偏移**，128 = 零点
-    // 增强）——before = amount×d（未抑制）、after = amount×d×ratio（抑制后）
-    let (w, h) = y.dimensions();
-    let n = (w * h) as usize;
-    let mut delta_before = cfg.dump_enhance.then(|| vec![0u8; n]);
-    let mut delta_after = cfg.dump_enhance.then(|| vec![0u8; n]);
-    for (i, (p, b)) in y.pixels_mut().zip(blurred.pixels()).enumerate() {
-        let ratio = if ratios.is_empty() { 1.0 } else { ratios[i] };
-        let yv = f32::from(p[0]);
-        let d = yv - f32::from(b[0]);
-        let e = if d > 0.0 {
-            amount * ratio * d
-        } else {
-            amount * d
-        };
-        if let Some(buf) = &mut delta_before {
-            buf[i] = (amount * d + 128.0).clamp(0.0, 255.0) as u8;
-        }
-        if let Some(buf) = &mut delta_after {
-            buf[i] = (e + 128.0).clamp(0.0, 255.0) as u8;
-        }
-        let v = (yv + e).clamp(0.0, 255.0);
-        p[0] = v as u8;
-    }
-    if let Some(buf) = delta_before {
-        dump_gray_bmp(
-            &gray_from(buf, w, h),
-            "sharpen_delta_before.bmp",
-            "锐化未抑制增强量",
-        );
-    }
-    if let Some(buf) = delta_after {
-        dump_gray_bmp(
-            &gray_from(buf, w, h),
-            "sharpen_delta_after.bmp",
-            "锐化抑制后增强量",
-        );
-    }
-    // debug dump 锐化输出 Y（最终增强后的亮度平面）
-    if cfg.dump_y {
-        dump_gray_bmp(y, "sharpen_y_after.bmp", "锐化输出 Y");
-    }
-    (Some(t.elapsed()), shoot_img)
-}
-
-/// 缓冲 → 灰度图（dump 辅助；缓冲尺寸与 (w,h) 自洽由调用方保证）
-fn gray_from(buf: Vec<u8>, w: u32, h: u32) -> image::GrayImage {
-    image::GrayImage::from_raw(w, h, buf).expect("缓冲与尺寸自洽")
-}
-
-/// debug dump：灰度图 bmp（缓存目录 debug/ 下固定名覆盖；失败静默 WARN，
-/// debug 功能不影响正常解码）
-fn dump_gray_bmp(img: &image::GrayImage, name: &str, desc: &str) {
-    let Some(path) = dump_path(name) else { return };
-    match img.save(&path) {
-        Ok(()) => tracing::info!("debug dump: {desc} {:?}", path),
-        Err(e) => tracing::warn!("debug dump {desc} 失败: {e}"),
-    }
-}
-
-/// debug dump：白边抑制曲线查表 256 行（缓存目录 debug/sharpen_curve_dump.txt，
-/// shoot_v→ratio，验证折点分段线性插值生效；固定名覆盖）
-fn dump_curve_txt(lut: &[f32; 256]) {
-    let Some(path) = dump_path("sharpen_curve_dump.txt") else {
-        return;
-    };
-    let mut s = String::with_capacity(256 * 16);
-    s.push_str("# 白边抑制曲线查表 dump：shoot_v -> ratio（折点分段线性插值）\n");
-    for (v, r) in lut.iter().enumerate() {
-        s.push_str(&format!("{v} {:.4}\n", *r));
-    }
-    match std::fs::write(&path, s) {
-        Ok(()) => tracing::info!("debug dump: 白边曲线查表 {:?}", path),
-        Err(e) => tracing::warn!("debug dump curve 失败: {e}"),
-    }
-}
-
-/// k 尺度窗口方差（内部区固定偏移四角定址）：窗口和先收 u32（sum ≤ 255×49、
-/// sumsq ≤ 65025×49）再转 f32——u64→f32 无 AVX-512 时是多周期软序列
-#[inline(always)]
-fn window_var(sum: &[u64], sum2: &[u64], base: usize, stride: usize, k: usize, inv: f32) -> f32 {
-    let br = base + (k + 1) * stride + (k + 1);
-    let tl = base - k * stride - k;
-    let tr = base - k * stride + (k + 1);
-    let bl = base + (k + 1) * stride - k;
-    let mean = (sum[br] + sum[tl] - sum[tr] - sum[bl]) as u32 as f32 * inv;
-    let q = (sum2[br] + sum2[tl] - sum2[tr] - sum2[bl]) as u32 as f32 * inv;
-    q - mean * mean
-}
-
-/// shoot.c mode 0 整数组合：跨尺度方差差（**方向保留，不取 abs**——实测
-/// abs 响应毛躁、点亮细结构两侧反转差值导致结构紊乱；方向保留只响应
-/// v7>v3 的宽边 flank，边缘带干净）乘敏感度增益后转 i32 CLIP 0..255，
-/// 组合出 shoot_v ∈ 0..255。增益语义：缓坡等边缘的方差差量级小（如
-/// 4 级/px 坡 v7−v3≈53），1.0 时落在 0..255 低段够不到曲线拐点——gain
-/// 线性展宽让拐点对得上，1.0 = 最接近原始 shoot.c 语义。全程无 sqrt
-/// 无除法——shoot 检测不吃精度，整数化零观感损失
-#[inline(always)]
-fn shoot_v_of(v3: f32, v5: f32, v7: f32, gain: f32) -> usize {
-    let s1 = ((((v7 - v3) * gain) as i32) / 2).clamp(0, 255);
-    let s2 = (((v7 - v5) * gain) as i32).clamp(0, 255);
-    (((s1 + s2 + 1) / 2).clamp(0, 255)) as usize
-}
-
-/// config 曲线解析：折点校验（x ∈ (0,255] 严格递增、y ∈ [0,1]），非法回退
-/// 默认曲线并返回 false（调用方 WARN，不静默，同 [`DenoiseAlgo::parse`]
-/// 先例）；空表 = 关闭（连方差计算都跳过）返回 (None, true)
-fn parse_white_edge_curve(curve: &[(f32, f32)]) -> (Option<[f32; 256]>, bool) {
-    use crate::config::DEFAULT_WHITE_EDGE_CURVE;
-    if curve.is_empty() {
-        return (None, true);
-    }
-    let valid = curve[0].0 > 0.0
-        && curve
-            .iter()
-            .all(|&(x, y)| (0.0..=255.0).contains(&x) && (0.0..=1.0).contains(&y))
-        && curve.windows(2).all(|w| w[0].0 < w[1].0);
-    if valid {
-        (Some(build_white_edge_lut(curve)), true)
-    } else {
-        (Some(build_white_edge_lut(&DEFAULT_WHITE_EDGE_CURVE)), false)
-    }
-}
-
-/// 折点曲线 → 256 项 ratio 查表：隐含首点 [0, 1]（shoot_v 低于首折点从 1
-/// 渐变到首点 y——细纹理轻压不误伤），折点间**分段线性插值**，折点精确
-/// 落值，末点后平坦 = 末点 y。前提：curve 非空且已通过校验（x>0 严格递增）
-fn build_white_edge_lut(curve: &[(f32, f32)]) -> [f32; 256] {
-    let mut lut = [1.0f32; 256];
-    let (mut px, mut py) = (0.0f32, 1.0f32); // 隐含首点 [0, 1]
-    let mut vi = 0usize; // 下一个待填的 shoot_v
-    for &(x, y) in curve {
-        let y = y.clamp(0.0, 1.0);
-        let xi = (x.round() as usize).clamp(1, 255);
-        // [vi, xi) 区间从 (px,py) 到 (x,y) 线性插值（x−px>0 由严格递增保证）
-        while vi < xi {
-            let t = (vi as f32 - px) / (x - px);
-            lut[vi] = (py + (y - py) * t).clamp(0.0, 1.0);
-            vi += 1;
-        }
-        lut[xi] = y; // 折点精确落值
-        vi = xi + 1;
-        px = x;
-        py = y;
-    }
-    while vi <= 255 {
-        lut[vi] = py; // 末点后平坦延伸
-        vi += 1;
-    }
-    lut[0] = 1.0; // shoot_v=0（细纹理）恒不抑制，机制保证
-    lut
-}
-
-/// shoot 白边抑制比例表（每像素 0~1，1 = 不抑制）：多尺度亮度方差（3×3/
-/// 5×5/7×7）逐点求跨尺度方差差，按相机 ISP 库 shoot.c get_shoot_value
-/// mode 0 整数组合出 shoot_v ∈ 0..255——孤立强边周围 7×7 窗口方差显著高于
-/// 局部 3×3 → 方差差大 → shoot_v 大；细纹理/噪点各尺度方差相近、强边正
-/// 中心 var3≈var7 → shoot_v≈0。ratio 由曲线查表给出（[`build_white_edge_lut`]，
-/// `lut[shoot_v]`），shoot_v 越大 ratio 越小。
-///
-/// 性能：三尺度 6 个窗口量（各尺度 sum/sumsq）全部从**同一份积分图** O(1)
-/// 查表复用——前缀和一次建图（1 趟 Y 读 + 2 个 u64 表写），替代按尺度
-/// 各跑 box_filter 的 12 趟全图扫描 + 6 次临时缓冲分配。窗口边界 clamp 到
-/// 图界，输入 = Y 平面（YUV 域增强链的亮度，u8；方差检测对 ±1 亮度不
-/// 敏感），u64 前缀和精确无损（sumsq ≤ 65025×像素数 ≪ u64 溢出）。
-/// `need_shoot` 时同步产出
-/// shoot_v 灰度图（debug dump 验证强边检测 + **防振铃边缘定向掩码**共用；
-/// 关闭时不分配零开销）
-fn shoot_ratios(
-    y_img: &image::GrayImage,
-    lut: &[f32; 256],
-    gain: f32,
-    dilate: u32,
-    need_shoot: bool,
-) -> (Vec<f32>, Option<image::GrayImage>) {
-    let (w, h) = (y_img.width() as usize, y_img.height() as usize);
-    let stride = w + 1;
-    // 亮度及其平方的前缀和积分图：(w+1)×(h+1) 首行/首列全 0，免边界分支
-    let mut sum = vec![0u64; stride * (h + 1)];
-    let mut sum2 = vec![0u64; stride * (h + 1)];
-    for y in 0..h {
-        let (cur, prev) = ((y + 1) * stride, y * stride);
-        let (mut rs, mut rs2) = (0u64, 0u64);
-        for x in 0..w {
-            let l = u64::from(y_img[(x as u32, y as u32)][0]);
-            rs += l;
-            rs2 += l * l;
-            sum[cur + x + 1] = sum[prev + x + 1] + rs;
-            sum2[cur + x + 1] = sum2[prev + x + 1] + rs2;
-        }
-    }
-    // 三尺度方差 → shoot_v 字节图（膨胀/查表/dump 三消费者共用一份）
-    let inv_n = [1.0f32 / 9.0, 1.0 / 25.0, 1.0 / 49.0];
-    let mut sv_map = vec![0u8; w * h];
-    // 内部区：k 尺度窗口 [x−k, x+k+1)×[y−k, y+k+1)，四角定址固定偏移
-    // （br/tl/tr/bl），像素数倒数预算，零除法零边界分支零逐像素 if——
-    // 热循环无任何分叉，与手写基准循环结构一致（实测 closure + 逐像素
-    // 分支版本合成段慢一倍）
-    for y in 3..h.saturating_sub(3) {
-        for x in 3..w.saturating_sub(3) {
-            let base = y * stride + x;
-            let v3 = window_var(&sum, &sum2, base, stride, 1, inv_n[0]);
-            let v5 = window_var(&sum, &sum2, base, stride, 2, inv_n[1]);
-            let v7 = window_var(&sum, &sum2, base, stride, 3, inv_n[2]);
-            sv_map[y * w + x] = shoot_v_of(v3, v5, v7, gain) as u8;
-        }
-    }
-    // 边框窄带（3px）：窗口 clamp 到图界，通用四角查表（冷路径；四条带各
-    // 自直跑，免全图扫描；h/w < 6 时带重叠，同值重复写无害）
-    let mut band = |y: usize, x: usize| {
-        let var = |r: usize| -> f32 {
-            let xa = x.saturating_sub(r);
-            let ya = y.saturating_sub(r);
-            let xb = (x + r + 1).min(w);
-            let yb = (y + r + 1).min(h);
-            let inv = 1.0 / ((xb - xa) * (yb - ya)) as f32;
-            let (a, b) = (ya * stride, yb * stride);
-            let mean = (sum[b + xb] + sum[a + xa] - sum[a + xb] - sum[b + xa]) as u32 as f32 * inv;
-            let q = (sum2[b + xb] + sum2[a + xa] - sum2[a + xb] - sum2[b + xa]) as u32 as f32 * inv;
-            q - mean * mean
-        };
-        sv_map[y * w + x] = shoot_v_of(var(1), var(2), var(3), gain) as u8;
-    };
-    for y in 0..h.min(3) {
-        for x in 0..w {
-            band(y, x);
-        }
-    }
-    for y in h.saturating_sub(3)..h {
-        for x in 0..w {
-            band(y, x);
-        }
-    }
-    for y in 3..h.saturating_sub(3) {
-        for x in 0..w.min(3) {
-            band(y, x);
-        }
-        for x in w.saturating_sub(3)..w {
-            band(y, x);
-        }
-    }
-    // flank 带外扩：方向保留的方差差响应天然呈"高亮带在真边缘外侧 1~2px"
-    // （边缘正中 v3≈v7≈v5 差值收敛为低值）——小半径 max 膨胀把干净的
-    // flank 带向外扩（1 = 外扩 1px，2 = 外扩 2px），覆盖真边缘线本身。
-    // 0 = 关（原始逐点语义）
-    if dilate > 0 {
-        max_dilate(&mut sv_map, w, h, dilate as usize);
-    }
-    // 曲线查表（膨胀后的 sv 驱动 ratio 与 dump——dump 显示的就是实际
-    // 参与抑制的值，验证覆盖时所见即所得）
-    let mut ratios = vec![0f32; w * h];
-    for (r, &sv) in ratios.iter_mut().zip(sv_map.iter()) {
-        *r = lut[sv as usize];
-    }
-    let shoot_dump = need_shoot.then(|| {
-        let mut g = image::GrayImage::new(w as u32, h as u32);
-        let raw: &mut [u8] = &mut g;
-        raw.copy_from_slice(&sv_map);
-        g
-    });
-    (ratios, shoot_dump)
-}
-
-/// 分离式最大值滤波（水平一趟 + 垂直一趟，窗口 clamp 图界）——两趟各
-/// O(n·(2r+1))，n 为像素数；r≤4 的窄窗口远优于逐像素方形扫描。把 flank
-/// 高亮带向外扩 r 像素（1 = 外扩 1px），覆盖真边缘线本身
-fn max_dilate(map: &mut [u8], w: usize, h: usize, r: usize) {
-    let mut tmp = vec![0u8; map.len()];
-    for y in 0..h {
-        let row = &map[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        for (x, o) in out.iter_mut().enumerate() {
-            let lo = x.saturating_sub(r);
-            let hi = (x + r + 1).min(w);
-            *o = row[lo..hi].iter().max().copied().unwrap_or(0);
-        }
-    }
-    for x in 0..w {
-        for y in 0..h {
-            let lo = y.saturating_sub(r);
-            let hi = (y + r + 1).min(h);
-            let m = (lo..hi).map(|yy| tmp[yy * w + x]).max().unwrap_or(0);
-            map[y * w + x] = m;
-        }
-    }
-}
-
-/// 3×3 双边滤波（保边降噪，锐化前置）：空间权重固定 3×3 高斯 σs=1.0，
-/// 颜色权重按中心与邻点**亮度差的指数衰减**——`sigma_c`（亮度级 0~100）
-/// 是颜色容忍度：亮度差小于它的邻点参与平均。sigma_c 越大平均越猛，皮肤
-/// 渐变/毛孔等弱纹理也被抹掉（涂抹感）；越小只压最细噪点、弱纹理全保。
-/// YUV 域语义：作用于 Y 平面，色度不被降噪（彩色噪点保留）。中心权重恒
-/// 1.0 无除零；O(n·9) 纯 Rust，2K 图 ~10ms 后台执行
-fn bilateral_3x3(img: &image::GrayImage, sigma_c: f32) -> image::GrayImage {
-    // 3×3 高斯 σs=1.0：exp(-0.5/2σs²)=0.6065（正交）、exp(-1/2σs²)=0.3679（对角）
-    const SW: [f32; 9] = [
-        0.3679, 0.6065, 0.3679, 0.6065, 1.0, 0.6065, 0.3679, 0.6065, 0.3679,
-    ];
-    let (w, h) = (img.width() as i64, img.height() as i64);
-    let src = img.as_raw();
-    let mut out = Vec::with_capacity(src.len());
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) as usize;
-            let lc = f32::from(src[idx]);
-            let (mut acc, mut wsum) = (0f32, 0f32);
-            let mut k = 0;
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    // 边界钳位到图内（边缘邻点重复采样，简单且够用）
-                    let (ny, nx) = ((y + dy).clamp(0, h - 1), (x + dx).clamp(0, w - 1));
-                    let j = (ny * w + nx) as usize;
-                    let d = f32::from(src[j]) - lc;
-                    let wgt = SW[k] * (-(d * d) / (2.0 * sigma_c * sigma_c)).exp();
-                    acc += wgt * f32::from(src[j]);
-                    wsum += wgt;
-                    k += 1;
-                }
-            }
-            out.push((acc / wsum).clamp(0.0, 255.0) as u8);
-        }
-    }
-    image::GrayImage::from_raw(img.width(), img.height(), out).expect("缓冲与尺寸自洽")
-}
-
-/// 导向滤波（self-guided 灰度版，保边降噪可选项）：引导图 = 自身亮度 I。
-/// O(1)/像素——窗口半径无关的滑动 box 均值 ×4 遍 + 线性算术，全程无 exp
-/// （双边 3×3 每像素 9 次 exp 是其性能大头），2K 图 r=2 约 40ms 后台执行、
-/// 与双边 3×3（~30ms）同量级。峰值临时内存 ~4 个 f32 亮度缓冲（2K 图
-/// ~60MB、7000P 相机图 ~520MB，后台解码线程瞬时分配用完即释放）
-///
-/// 算法（He et al. 2010，I=P self-guided）：
-///   mean_I = box(I)；corr = box(I·I)；cov = corr − mean_I²
-///   a = cov/(cov+ε)；b = (1−a)·mean_I；q = box(a)·I + box(b)
-/// ε 是"结构方差容忍度"：局部方差 ≪ ε 的区域（平坦/弱纹理）q→局部均值
-/// （噪点被平均）；方差 ≫ ε 的区域（强边缘/渐变）a→0、b→I、q→I 原值保留。
-/// 与双边 σc 的换算：亮度差容忍 D 级 ↔ 方差容忍 D²，故 ε = strength²，
-/// 两算法 strength 同值即可公平对比（见 config image_full_guided_strength）。
-/// 渐进渐变（皮肤、头发过渡带）局部方差远小于强边缘 → 不被吸干，这是相对
-/// 双边的核心增益；孤立强噪点抑制弱于双边（噪点抬高了局部方差，a 不趋零）
-/// ——噪点类型按图源 A/B 选择
-///
-/// 输出 = 平滑后的 Y（YUV 域语义：只改亮度，色度原样保留）。边缘 clamp 重复采样
-fn guided_denoise(img: &image::GrayImage, strength: f32, radius: u32) -> image::GrayImage {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let r = radius.clamp(1, 8) as usize;
-    let eps = strength.clamp(0.1, 100.0) * strength.clamp(0.1, 100.0);
-    // 输入即 Y 平面（f32 视图）
-    let lum: Vec<f32> = img.as_raw().iter().map(|v| f32::from(*v)).collect();
-    let mut mean_i = box_filter(&lum, w, h, r);
-    // corr = box(I·I) − mean_I² → 原地换算成 a = cov/(cov+ε)
-    let sq: Vec<f32> = lum.iter().map(|v| v * v).collect();
-    let mut a = box_filter(&sq, w, h, r);
-    drop(sq);
-    for i in 0..a.len() {
-        let cov = a[i] - mean_i[i] * mean_i[i];
-        a[i] = cov / (cov + eps);
-    }
-    // b = (1−a)·mean_I 原地写进 mean_i（mean_I 已消费完）
-    for i in 0..mean_i.len() {
-        mean_i[i] = (1.0 - a[i]) * mean_i[i];
-    }
-    let mean_a = box_filter(&a, w, h, r);
-    drop(a);
-    let mean_b = box_filter(&mean_i, w, h, r);
-    // q = mean_a·I + mean_b → 逐像素回写 Y（无需 q 缓冲）
-    let out = img
-        .as_raw()
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let delta = mean_a[i] * lum[i] + mean_b[i] - lum[i];
-            (f32::from(*v) + delta).clamp(0.0, 255.0) as u8
-        })
-        .collect();
-    image::GrayImage::from_raw(img.width(), img.height(), out).expect("缓冲与尺寸自洽")
-}
-
-/// 一维滑动 box 均值两段式（水平→垂直），边缘 clamp 重复采样（窗口恒
-/// (2r+1) 个样本、除数恒窗口大小，等效边缘延拓）。每像素 O(1)（加新列减
-/// 旧列）与半径无关，O(w) 列和临时；两段式共分配 2 个 (w×h) 缓冲
-fn box_filter(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let win = (2 * r + 1) as f32;
-    // 水平段：行内滑窗（原地输出到 tmp）
-    let mut tmp = vec![0f32; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        let mut sum = 0f32;
-        for j in 0..(2 * r + 1) {
-            let x = (j as isize - r as isize).clamp(0, w as isize - 1) as usize;
-            sum += row[x];
-        }
-        for x in 0..w {
-            out[x] = sum / win;
-            // 推进：x→x+1 加右新列、减左退列（均 clamp，重复列加减抵消）
-            let add = (x + r + 1).min(w - 1);
-            let sub = (x as isize - r as isize).clamp(0, w as isize - 1) as usize;
-            sum += row[add] - row[sub];
-        }
-    }
-    // 垂直段：列和增量滑窗（原地输出到 dst）
-    let mut dst = vec![0f32; w * h];
-    let mut colsum = vec![0f32; w];
-    for j in 0..(2 * r + 1) {
-        let y = (j as isize - r as isize).clamp(0, h as isize - 1) as usize;
-        for (x, cs) in colsum.iter_mut().enumerate() {
-            *cs += tmp[y * w + x];
-        }
-    }
-    for y in 0..h {
-        let out = &mut dst[y * w..(y + 1) * w];
-        out.copy_from_slice(&colsum);
-        for v in out.iter_mut() {
-            *v /= win;
-        }
-        let add = (y + r + 1).min(h - 1);
-        let sub = (y as isize - r as isize).clamp(0, h as isize - 1) as usize;
-        for (x, cs) in colsum.iter_mut().enumerate() {
-            *cs += tmp[add * w + x] - tmp[sub * w + x];
-        }
-    }
-    dst
 }
 
 /// DynamicImage → egui ColorImage（RGBA，unmultiplied——egui 内部预乘）
@@ -2818,225 +1917,17 @@ mod tests {
         c
     }
 
-    /// 开启锐化的测试配置（denoise 关：降噪滤波对合成阶跃图基本不动，
+    /// 开启锐化的测试配置（其余增强站全关：降噪滤波对合成阶跃图基本不动，
     /// 测试只验 unsharp 行为；白边抑制用默认曲线）
-    fn sharpen_on(amount: f32) -> SharpenCfg {
-        SharpenCfg {
-            on: true,
+    fn sharpen_on(amount: f32) -> IspConfig {
+        let mut c = IspConfig::OFF;
+        c.sharpen = crate::isp::SharpenConfig {
+            enable: true,
             amount,
             sigma: 1.0,
-            white_edge: Some(build_white_edge_lut(
-                &crate::config::DEFAULT_WHITE_EDGE_CURVE,
-            )),
-            shoot_gain: 1.0,
-            shoot_dilate: 1,
-            denoise: false,
-            algo: DenoiseAlgo::Bilateral,
-            bilateral_strength: 15.0,
-            guided_strength: 15.0,
-            guided_radius: 2,
-            dump_shoot: false,
-            dump_curve: false,
-            dump_y: false,
-            dump_enhance: false,
-            antiring: false,
-        }
-    }
-
-    #[test]
-    fn antiring_振铃钳回源值域() {
-        // 灰底 128 + 白块 255（强边对比 127）：Lanczos ×4 放大后强边旁必有
-        // 越界振铃（欠冲 <128 / 过冲 >255→被 fir 输出 clamp 到 255 后仍高于
-        // 源 cell 值域判断需要），antiring 后所有像素钳回源全局值域 [128,255]
-        let mut src = image::RgbaImage::new(16, 16);
-        for y in 0..16u32 {
-            for x in 0..16u32 {
-                let v = if (4..12).contains(&x) && (4..12).contains(&y) {
-                    255
-                } else {
-                    128
-                };
-                src.put_pixel(x, y, image::Rgba([v, v, v, 255]));
-            }
-        }
-        let out = fir_resize(image::DynamicImage::ImageRgba8(src.clone()), 64, 64).to_rgba8();
-        let mut fixed = out.clone();
-        // 掩码来自锐化链同一份 shoot_v 边缘检测（防振铃边缘定向的真实链路）
-        let lut = build_white_edge_lut(&crate::config::DEFAULT_WHITE_EDGE_CURVE);
-        let (_, mask) = shoot_ratios(&luma_plane(&src), &lut, 1.0, 1, true);
-        assert!(mask.is_some(), "棋盘强边应产出掩码");
-        antiring(&src, &mut fixed, &mask.unwrap());
-        assert_ne!(out.as_raw(), fixed.as_raw(), "强边振铃应被 clamp 修正");
-        assert!(
-            fixed
-                .pixels()
-                .all(|p| p[0] >= 128 && p[1] >= 128 && p[2] >= 128),
-            "欠冲振铃应钳回源值域下界 128"
-        );
-        // 无强边的线性渐变：shoot_v 全部低于阈值 → 掩码全空 → 完全恒等
-        // （边缘定向的整行/整 cell 跳过路径验证）
-        let mut ramp = image::RgbaImage::new(16, 16);
-        for y in 0..16u32 {
-            for x in 0..16u32 {
-                let v = (x * 16) as u8;
-                ramp.put_pixel(x, y, image::Rgba([v, v, v, 255]));
-            }
-        }
-        let r_out = fir_resize(image::DynamicImage::ImageRgba8(ramp.clone()), 64, 64).to_rgba8();
-        let mut r_fixed = r_out.clone();
-        let (_, r_mask) = shoot_ratios(&luma_plane(&ramp), &lut, 1.0, 1, true);
-        antiring(&ramp, &mut r_fixed, &r_mask.unwrap());
-        // 陡渐变（16 级/px）的方差跨尺度差同样大 → shoot_v≥阈值被标记
-        // （shoot 检测的是方差梯度非孤立强边）——但渐变无 unsharp 白边
-        // 问题，且 fir 的 Lanczos3 对陡渐变自身有 ±2 级实现误差（f32 权重
-        // 精度限制），clamp 把越界处拉回源 cell 值域 = 纠偏向真实线性值，
-        // 非误伤：clamp 量 = fir 越界量，≤2 级不可感知
-        let maxdiff = r_out
-            .pixels()
-            .zip(r_fixed.pixels())
-            .map(|(a, b)| {
-                (0..3)
-                    .map(|c| (a[c] as i32 - b[c] as i32).abs())
-                    .max()
-                    .unwrap()
-            })
-            .max()
-            .unwrap();
-        assert!(
-            maxdiff <= 2,
-            "渐变 clamp 幅度应仅限 fir 实现误差级别: {maxdiff}"
-        );
-    }
-
-    #[test]
-    fn box_filter_滑动均值与朴素参考一致() {
-        // 推进与可分离两段式（水平⊗垂直 = 2D box）的正确性
-        let (w, h, r) = (17, 13, 2);
-        let src: Vec<f32> = (0..w * h).map(|i| (i * 37 % 91) as f32 - 45.0).collect();
-        let got = box_filter(&src, w, h, r);
-        for y in 0..h {
-            for x in 0..w {
-                let mut s = 0f32;
-                for dy in -(r as isize)..=(r as isize) {
-                    for dx in -(r as isize)..=(r as isize) {
-                        let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                        let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                        s += src[ny * w + nx];
-                    }
-                }
-                let want = s / ((2 * r + 1) * (2 * r + 1)) as f32;
-                assert!(
-                    (got[y * w + x] - want).abs() < 1e-3,
-                    "({x},{y}) got={} want={want}",
-                    got[y * w + x]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn guided_denoise_压噪与保边() {
-        // 左右平坦区叠 ±10 确定性噪点，中带为无噪强边（与两侧差 120）：
-        // ε = strength² = 225 ≫ 噪点窗口方差 → 平坦区平均压噪；强边窗口
-        // 方差 ~3600 ≫ ε → a→1、q→I 原值保留（YUV 域：输入即 Y 平面）
-        let (w, h) = (48, 16);
-        let mut img = image::GrayImage::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let base: i16 = if (20..28).contains(&x) { 200 } else { 80 };
-                let noise: i16 = if (20..28).contains(&x) {
-                    0
-                } else {
-                    ((x * 7 + y * 13) % 23) as i16 - 11
-                };
-                let v = (base + noise).clamp(0, 255) as u8;
-                img.put_pixel(x, y, image::Luma([v]));
-            }
-        }
-        let lum = |im: &image::GrayImage, x: u32, y: u32| f32::from(im[(x, y)][0]);
-        let out = guided_denoise(&img, 15.0, 2);
-        // 强边竖带基本保留：导向滤波的 box(a)/box(b) 二次平滑允许边缘
-        // ~几个百分点的过渡（区别于双边的权重压零硬保留），但绝不允许
-        // 被"吸干"——竖带亮度必须仍接近 200（差 ≤8 / 原差 120）
-        for y in 0..h {
-            for x in 20..28 {
-                let d = lum(&out, x, y) - lum(&img, x, y);
-                assert!(d >= -8.0 && d <= 2.0, "强边被改 ({x},{y}) Δ={d}");
-            }
-        }
-        // 平坦区噪点能量（相对区域均值的均方差）下降 >60%
-        let noise_energy = |im: &image::GrayImage| {
-            let mut sum = 0f64;
-            let mut sum2 = 0f64;
-            let mut n = 0u64;
-            for y in 0..h {
-                for x in 0..w {
-                    if (20..28).contains(&x) {
-                        continue;
-                    }
-                    let l = lum(im, x, y) as f64;
-                    sum += l;
-                    sum2 += l * l;
-                    n += 1;
-                }
-            }
-            (sum2 / n as f64 - (sum / n as f64).powi(2)).sqrt()
+            ..crate::isp::SharpenConfig::default()
         };
-        assert!(
-            noise_energy(&out) < noise_energy(&img) * 0.4,
-            "噪点未被压住: {} → {}",
-            noise_energy(&img),
-            noise_energy(&out)
-        );
-    }
-
-    #[test]
-    fn denoise_algo_解析回退与标记() {
-        assert_eq!(DenoiseAlgo::parse("guided"), (DenoiseAlgo::Guided, true));
-        assert_eq!(DenoiseAlgo::parse(" Guided "), (DenoiseAlgo::Guided, true));
-        assert_eq!(
-            DenoiseAlgo::parse("bilateral"),
-            (DenoiseAlgo::Bilateral, true)
-        );
-        // 非法值回退导向（默认算法）+ 标记 false（调用方 WARN 不静默）
-        assert_eq!(DenoiseAlgo::parse("nlmeans"), (DenoiseAlgo::Guided, false));
-        // tag 降噪标记带算法名：A/B 对比时看解码日志即可分辨走了哪条链
-        let mut c = sharpen_on(0.6);
-        c.denoise = true;
-        c.algo = DenoiseAlgo::Guided;
-        assert_eq!(c.tag(), " 降噪[导向]+锐化");
-        c.algo = DenoiseAlgo::Bilateral;
-        assert_eq!(c.tag(), " 降噪[双边]+锐化");
-    }
-
-    #[test]
-    fn sharpen_full_降噪算法分发真实生效() {
-        // 噪声图 + amount 0（unsharp 恒等）→ 输出差异只来自降噪算法本身，
-        // 证明 match 分发没有写错支路
-        let (w, h) = (24, 24);
-        let mut img = image::RgbaImage::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let v = ((x * 7 + y * 13) % 91 + 80).clamp(0, 255) as u8;
-                img.put_pixel(x, y, image::Rgba([v, v, v, 255]));
-            }
-        }
-        let mut cfg = sharpen_on(0.0);
-        cfg.denoise = true;
-        let src = image::DynamicImage::ImageRgba8(img);
-        cfg.algo = DenoiseAlgo::Guided;
-        let guided = sharpen_full(src.clone(), &cfg).0.to_rgba8();
-        cfg.algo = DenoiseAlgo::Bilateral;
-        let bilateral = sharpen_full(src, &cfg).0.to_rgba8();
-        let diff = guided
-            .pixels()
-            .zip(bilateral.pixels())
-            .filter(|(a, b)| a[0] != b[0])
-            .count();
-        assert!(
-            diff > w as usize * h as usize / 10,
-            "两算法输出几乎相同，分发可疑: diff={diff}"
-        );
+        c
     }
 
     #[test]
@@ -3155,9 +2046,9 @@ mod tests {
         for (nw, nh) in [(3840, 2160u32), (7680, 4320), (11520, 6480)] {
             let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(2560, 1440));
             let t = Instant::now();
-            let out = fir_resize(img, nw, nh);
+            let out = upscale(img, nw as f64, nw);
             println!(
-                "fir_resize 2560x1440 → {}x{} ({}MP): {}ms",
+                "upscale 2560x1440 → {}x{} ({}MP): {}ms",
                 nw,
                 nh,
                 nw as u64 * nh as u64 / 1_000_000,
@@ -3195,69 +2086,40 @@ mod tests {
     }
 
     #[test]
-    fn resample_基础档按密度预放大() {
-        // 阈值型：native×factor ≤ max_dim 才 Lanczos ×factor（factor=ppp，
+    fn resample_spec_基础档按密度预放大() {
+        // 阈值型：native×factor ≤ max_dim 才预放大 ×factor（factor=ppp，
         // 150% 屏 ×1.5）——翻页即 100% 密度直出
-        let out = resample(image::DynamicImage::new_rgb8(20, 10), 4096, false, 2.0);
-        assert_eq!((out.width(), out.height()), (40, 20));
-        let out = resample(image::DynamicImage::new_rgb8(2000, 1000), 4096, false, 1.5);
-        assert_eq!((out.width(), out.height()), (3000, 1500));
+        let (spec, small) = resample_spec(20, 10, 4096, 2.0);
+        assert!(!small);
+        let s = spec.expect("阈值内应产出放大规格");
+        assert_eq!((s.factor, s.cap), (2.0, 4096));
+        let (spec, small) = resample_spec(2000, 1000, 4096, 1.5);
+        assert!(!small && spec.map(|s| s.factor) == Some(1.5));
         // 超阈值：原尺寸直进（超大图免降采样损失，深放大交给 GPU 双线性）
-        let out = resample(image::DynamicImage::new_rgb8(3000, 2000), 4096, false, 1.5);
-        assert_eq!(
-            (out.width(), out.height()),
-            (3000, 2000),
-            "×1.5 超 4096 原图直进"
-        );
+        let (spec, small) = resample_spec(3000, 2000, 4096, 1.5);
+        assert!(!small && spec.is_none(), "×1.5 超 4096 原图直进");
         // ppp=1.0 屏（factor=1）：不无谓重采样
-        let out = resample(image::DynamicImage::new_rgb8(800, 600), 4096, false, 1.0);
-        assert_eq!((out.width(), out.height()), (800, 600));
+        let (spec, small) = resample_spec(800, 600, 4096, 1.0);
+        assert!(!small && spec.is_none());
     }
 
     #[test]
-    fn resample_高清档clamp放大() {
-        // clamp 型：无条件 ×factor、按最长边等比封顶 FULL_MAX_DIM(12288)
-        // （factor=ppp×3；native ≤ image_max_dim 资格由触发方保证）
-        let out = resample(image::DynamicImage::new_rgb8(1920, 1080), 8192, true, 2.0);
-        assert_eq!((out.width(), out.height()), (3840, 2160));
-        let out = resample(image::DynamicImage::new_rgb8(4096, 3072), 8192, true, 2.0);
-        assert_eq!((out.width(), out.height()), (8192, 6144), "×2 未触顶");
-        let out = resample(image::DynamicImage::new_rgb8(2000, 1500), 8192, true, 4.0);
-        assert_eq!(
-            (out.width(), out.height()),
-            (8000, 6000),
-            "×4 未触顶整体放大"
-        );
-        let out = resample(image::DynamicImage::new_rgb8(4096, 1000), 8192, true, 4.0);
-        // 最长边 16384→12288 等比缩（scale=3），短边随比例 1000→3000
-        //（逐边独立 clamp 会畸变成 12288×4000）
-        assert_eq!((out.width(), out.height()), (12288, 3000));
-        // 像素预算二次封顶：正方形极端图 12288²≈151MP 超预算等比缩回
-        let out = resample(image::DynamicImage::new_rgb8(4096, 4096), 4096, true, 3.0);
-        assert_eq!(out.width(), out.height(), "正方形极端图保持等比");
-        assert!(
-            out.width() as u64 * out.height() as u64 <= FULL_MAX_PIXELS,
-            "总像素不超预算"
-        );
+    fn full_spec_封顶与预算() {
+        // clamp 型：无条件 ×factor、按最长边封顶 FULL_MAX_DIM(12288) +
+        // 总像素预算 FULL_MAX_PIXELS（尺寸数学在 isp::target_size，isp 层
+        // 已有单测覆盖 1920×2 / 4096×4 触顶 / 正方形预算缩回）
+        let s = full_spec(3.0);
+        assert_eq!((s.cap, s.max_pixels), (FULL_MAX_DIM, FULL_MAX_PIXELS));
     }
 
     #[test]
-    fn resample_病态图8192兜底() {
+    fn resample_spec_病态图8192兜底() {
         // 基础档兜底：>8192 病图等比降到 8192（快速 box 采样 + mipmap）
-        let out = resample(image::DynamicImage::new_rgb8(9000, 7000), 4096, false, 1.0);
-        assert_eq!((out.width(), out.height()), (8192, 6372)); // 7000×8192/9000=6371.6→6372
-                                                               // 高清档：最长边封顶 12288 + 像素预算兜底（防御性路径，full 资格
-                                                               // 图理论到不了这）
-        let out = resample(image::DynamicImage::new_rgb8(10000, 8000), 8192, true, 3.0);
-        assert!(out.width() <= FULL_MAX_DIM && out.height() <= FULL_MAX_DIM);
-        assert!(
-            out.width() as u64 * out.height() as u64 <= FULL_MAX_PIXELS,
-            "总像素不超预算"
-        );
-        assert!(
-            (out.width() as f64 / out.height() as f64 - 1.25).abs() < 0.01,
-            "病态图降采样仍保持 10000:8000 比例"
-        );
+        let (spec, small) = resample_spec(9000, 7000, 4096, 1.0);
+        assert!(small && spec.is_none());
+        // 高清档同样先兜底（防御性路径，full 资格图理论到不了这）
+        let (spec, small) = resample_spec(10000, 8000, 8192, 3.0);
+        assert!(small && spec.is_none(), "病态图兜底优先于预放大");
     }
 
     #[test]
@@ -3267,220 +2129,6 @@ mod tests {
         assert_eq!((out.width(), out.height()), (4096, 2731)); // 4000×4096/6000=2730.7
         let out = thumbnail_cap(image::DynamicImage::new_rgb8(100, 80), 4096);
         assert_eq!((out.width(), out.height()), (100, 80));
-    }
-
-    #[test]
-    fn sharpen_full_锐化行为() {
-        // 纯色图：无边缘无细节，锐化不动（px 与 blur(px) 全等）
-        let flat = image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
-            16,
-            16,
-            image::Luma([128]),
-        ));
-        let out = sharpen_full(flat, &sharpen_on(0.6)).0.to_rgba8();
-        assert!(out.pixels().all(|p| p[0] == 128));
-        // 垂直阶跃：左 64 右 192（取中灰区间防 0/255 饱和掩盖效果），
-        // 边缘内侧低侧压暗 = 坡度变陡；高侧在 flank 带抑制区内（dilate=1
-        // 合并夹缝覆盖边界），正向增强被压 = 白边抑制生效、无过冲
-        let mut img = image::GrayImage::new(16, 8);
-        for row in img.rows_mut() {
-            for (x, p) in row.enumerate() {
-                *p = image::Luma([if x < 8 { 64 } else { 192 }]);
-            }
-        }
-        let out = sharpen_full(image::DynamicImage::ImageLuma8(img), &sharpen_on(0.6))
-            .0
-            .to_rgba8();
-        assert!(out.get_pixel(7, 4)[0] < 64, "边缘低侧应压暗");
-        assert!(
-            out.get_pixel(8, 4)[0] <= 195,
-            "边缘高侧过冲应被压制（默认曲线末点保留 5% 锐感，残余 ≤2 级）"
-        );
-    }
-
-    #[test]
-    fn sharpen_full_白边抑制() {
-        // 垂直阶跃（128 级差）：同一边缘两侧 blur 对称、差值幅度相同——
-        // shoot 白边抑制只压正向增强（亮侧），dilate=1 合并 flank 夹缝后
-        // 亮侧边界像素落在抑制区内：过冲全额压灭（白边消失），暗侧压暗
-        // （负向增强不受 ratio）保留 = 边缘对比仍增强
-        let mut img = image::GrayImage::new(16, 8);
-        for row in img.rows_mut() {
-            for (x, p) in row.enumerate() {
-                *p = image::Luma([if x < 8 { 64 } else { 192 }]);
-            }
-        }
-        let out = sharpen_full(image::DynamicImage::ImageLuma8(img), &sharpen_on(0.6))
-            .0
-            .to_rgba8();
-        let hi = i32::from(out.get_pixel(8, 4)[0]) - 192;
-        let lo = 64 - i32::from(out.get_pixel(7, 4)[0]);
-        assert!(
-            hi <= 2,
-            "亮侧过冲应被压制（默认曲线末点 0.05 残余 ≤2 级）: +{hi}"
-        );
-        assert!(lo > 0, "暗侧压暗应保留（锐感来源）: −{lo}");
-        // curve = []（None）关闭：恢复对称 unsharp，两侧幅度一致（±1 给取整）
-        let mut img = image::GrayImage::new(16, 8);
-        for row in img.rows_mut() {
-            for (x, p) in row.enumerate() {
-                *p = image::Luma([if x < 8 { 64 } else { 192 }]);
-            }
-        }
-        let mut cfg = sharpen_on(0.6);
-        cfg.white_edge = None;
-        let out = sharpen_full(image::DynamicImage::ImageLuma8(img), &cfg)
-            .0
-            .to_rgba8();
-        let hi = i32::from(out.get_pixel(8, 4)[0]) - 192;
-        let lo = 64 - i32::from(out.get_pixel(7, 4)[0]);
-        assert!(
-            (hi - lo).abs() <= 1,
-            "关闭 shoot 后两侧应恢复对称: +{hi}/−{lo}"
-        );
-        // 细纹理不受抑制：幅度 8 的单像素凸起 shoot≈0（各尺度方差相近），
-        // 正向增强全额保留
-        let mut img = image::GrayImage::from_pixel(16, 16, image::Luma([128]));
-        *img.get_pixel_mut(8, 8) = image::Luma([136]);
-        let out = sharpen_full(image::DynamicImage::ImageLuma8(img), &sharpen_on(0.6))
-            .0
-            .to_rgba8();
-        let up = i32::from(out.get_pixel(8, 8)[0]) - 128;
-        assert!(up >= 3, "细纹理锐化被 shoot 误伤: +{up}");
-    }
-
-    #[test]
-    fn shoot_敏感度增益展宽缓坡() {
-        // 方向保留（不取 abs）语义：缓坡（4 级/px，v7−v3≈3.33·slope²≈53）
-        // 方差差量级小，gain=1 落在 0..255 低段够不到曲线拐点；高 gain 线性
-        // 展宽到 255（白边抑制生效区）。宽边阶跃 flank（差值大）不受增益影响
-        let mut img = image::GrayImage::new(32, 16);
-        for row in img.rows_mut() {
-            for (x, p) in row.enumerate() {
-                *p = image::Luma([64 + (4 * x as u32).min(128) as u8]);
-            }
-        }
-        let lut = build_white_edge_lut(&crate::config::DEFAULT_WHITE_EDGE_CURVE);
-        let (_, lo) = shoot_ratios(&img, &lut, 1.0, 1, true);
-        let (_, hi) = shoot_ratios(&img, &lut, 16.0, 1, true);
-        let (lo, hi) = (lo.unwrap(), hi.unwrap());
-        let (lo, hi): (&[u8], &[u8]) = (&lo, &hi);
-        let (m, e) = (4 * 32 + 16, 4 * 32 + 20);
-        assert!(lo[m] < 255, "增益前缓坡方差差不应顶满: {}", lo[m]);
-        assert_eq!(hi[m], 255, "高增益应把缓坡方差差展宽到满");
-        assert_eq!(hi[e], 255, "缓坡中部全域（7×7 完整窗口内）同样展宽");
-        // 阶跃强边 flank 在 gain=1 就已拉满（增益只影响低段）
-        let mut img = image::GrayImage::new(16, 8);
-        for row in img.rows_mut() {
-            for (x, p) in row.enumerate() {
-                *p = image::Luma([if x < 8 { 64 } else { 192 }]);
-            }
-        }
-        let (_, m) = shoot_ratios(&img, &lut, 1.0, 1, true);
-        let m: &[u8] = &m.unwrap();
-        assert_eq!(m[4 * 16 + 9], 255, "宽边 flank 在低增益下即应拉满");
-        // flank 带外扩：半径 1 把边缘外侧 1~2px 的高亮带向外扩，覆盖真边缘
-        // 线本身（膨胀前边缘正中 v3≈v7 差值收敛、落在低段）；0 = 关时可见偏移
-        let (_, d0) = shoot_ratios(&img, &lut, 1.0, 0, true);
-        let (_, d1) = shoot_ratios(&img, &lut, 1.0, 1, true);
-        let (d0, d1) = (d0.unwrap(), d1.unwrap());
-        let (d0, d1): (&[u8], &[u8]) = (&d0, &d1);
-        assert!(
-            d0[4 * 16 + 8] < 255,
-            "外扩前边缘正中是低值（flank 偏外 1~2px）"
-        );
-        assert_eq!(d1[4 * 16 + 8], 255, "外扩后 flank 带覆盖边缘正中");
-        // 方向保留的已知取舍（用户裁定）：细于窗口的结构（2px 亮线）方差差
-        // 方向反转（v5>v3>v7），clamp 负值为 0——线上与两侧 flank 全部无响应，
-        // 靠宽边 flank 带与外扩覆盖；abs 方案实测毛躁紊乱已弃用
-        let mut img = image::GrayImage::from_pixel(16, 16, image::Luma([64]));
-        for y in 0..16u32 {
-            img.put_pixel(8, y, image::Luma([192]));
-            img.put_pixel(9, y, image::Luma([192]));
-        }
-        let (_, m) = shoot_ratios(&img, &lut, 16.0, 0, true);
-        let m: &[u8] = &m.unwrap();
-        assert_eq!(m[4 * 16 + 8], 0, "2px 细线在方向保留语义下无响应（线上）");
-        assert_eq!(m[4 * 16 + 10], 0, "2px 细线在方向保留语义下无响应（flank）");
-    }
-
-    #[test]
-    fn 白边曲线_lut_构建() {
-        // 折点精确落值 + 分段线性插值 + 隐含首点 [0,1] + 末点平坦延伸
-        let lut = build_white_edge_lut(&[(100.0, 0.8), (200.0, 0.6), (240.0, 0.2), (255.0, 0.05)]);
-        assert_eq!(lut[0], 1.0, "shoot_v=0（细纹理）恒不抑制");
-        assert!((lut[50] - 0.9).abs() < 1e-6, "首段插值 0→100 中点应为 0.9");
-        assert_eq!(lut[100], 0.8, "折点精确落值");
-        assert_eq!(lut[200], 0.6, "折点精确落值");
-        assert!((lut[220] - 0.4).abs() < 1e-6, "200→240 段中点应为 0.4");
-        assert_eq!(lut[240], 0.2, "折点精确落值");
-        assert_eq!(lut[255], 0.05, "末点落值");
-        // 解析：空表 = 关闭；非法折点回退默认曲线（x 重复不递增 / x 越界 /
-        // y 越界三种）；合法曲线原样构建
-        assert_eq!(parse_white_edge_curve(&[]), (None, true), "空数组 = 关闭");
-        let (lut, ok) = parse_white_edge_curve(&[(100.0, 0.8), (100.0, 0.5)]);
-        let Some(lut) = lut else {
-            panic!("非法应回退默认曲线而非关闭")
-        };
-        assert!(!ok && lut[100] != 0.5, "x 不递增应回退默认曲线");
-        let (lut, ok) = parse_white_edge_curve(&[(300.0, 0.8)]);
-        let Some(lut) = lut else {
-            panic!("非法应回退默认曲线而非关闭")
-        };
-        assert!(!ok && lut[255] != 0.8, "x 越界应回退默认曲线");
-        let (lut, ok) = parse_white_edge_curve(&[(100.0, 1.5)]);
-        let Some(lut) = lut else {
-            panic!("非法应回退默认曲线而非关闭")
-        };
-        assert!(!ok && lut[100] != 1.5, "y 越界应回退默认曲线");
-        let default = build_white_edge_lut(&crate::config::DEFAULT_WHITE_EDGE_CURVE);
-        assert_eq!(lut, default, "回退值应等于默认曲线 LUT");
-        let (lut, ok) = parse_white_edge_curve(&[(100.0, 0.8)]);
-        let Some(lut) = lut else {
-            panic!("合法曲线应为 Some")
-        };
-        assert!(ok && lut[100] == 0.8, "合法折点原样构建");
-    }
-
-    #[test]
-    fn shoot_黑方块方向对称性诊断() {
-        // 白底黑方块四条边的 shoot 响应必须旋转对称——方差与窗口定址都是
-        // 方向无关的，任何方向差异都是实现缺陷。用户在真实照片 dump 上观察
-        // 到的"上/右 255、左/下 160"类不对称来自背景侧差异（v3 吃掉方差差，
-        // 见架构 13.4），合成均匀图上不存在
-        let lut = build_white_edge_lut(&crate::config::DEFAULT_WHITE_EDGE_CURVE);
-        for (name, sq) in [("黑0", 0u8), ("黑128", 128u8), ("黑192", 192u8)] {
-            let mut img = image::GrayImage::from_pixel(32, 32, image::Luma([255]));
-            for y in 11..21u32 {
-                for x in 11..21u32 {
-                    img.put_pixel(x, y, image::Luma([sq]));
-                }
-            }
-            for dilate in [0u32, 1] {
-                let (_, m) = shoot_ratios(&img, &lut, 1.0, dilate, true);
-                let raw: Vec<u8> = m.unwrap().into_raw();
-                // 旋转 90°（(x,y)→(31−y,x) 映射回同尺寸）逐点比对
-                for y in 0..32usize {
-                    for x in 0..32usize {
-                        let rotated = raw[x * 32 + (31 - y)];
-                        assert_eq!(
-                            raw[y * 32 + x],
-                            rotated,
-                            "{name} dilate={dilate} ({x},{y}) 旋转后不一致"
-                        );
-                    }
-                }
-                if dilate == 0 {
-                    println!("== {name} 方块 sv 网格（7..25）==");
-                    for y in 7..25usize {
-                        let row: String = (7..25usize)
-                            .map(|x| format!("{:4}", raw[y * 32 + x]))
-                            .collect();
-                        println!("{row}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -3502,7 +2150,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("sharpen_wire.png");
         std::fs::write(&p, buf.get_ref()).unwrap();
-        let decode = |cfg: SharpenCfg| {
+        let decode = |cfg: IspConfig| {
             let out = decode_image(
                 &ImageSource::File(p.clone()),
                 8192,
@@ -3519,7 +2167,7 @@ mod tests {
             };
             img
         };
-        let (off, on) = (decode(SharpenCfg::OFF), decode(sharpen_on(0.6)));
+        let (off, on) = (decode(IspConfig::OFF), decode(sharpen_on(0.6)));
         std::fs::remove_file(&p).ok();
         assert_eq!(off.size, on.size);
         assert_ne!(off.pixels, on.pixels, "锐化开/关边缘像素应有差异");
@@ -3527,15 +2175,18 @@ mod tests {
 
     #[test]
     fn 降噪独立于锐化开关() {
-        // 锐化关（on=false）而降噪开时，降噪仍生效——两开关解耦（历史上
-        // 降噪嵌在 sharpen_full 里被 on 连带关闭，是用户报的 bug）
-        let cfg = SharpenCfg {
-            on: false,
-            denoise: true,
-            algo: DenoiseAlgo::Guided,
-            guided_strength: 50.0,
-            guided_radius: 2,
-            ..sharpen_on(0.0)
+        // 锐化关（enable=false）而降噪开时，降噪仍生效——两开关解耦（历史上
+        // 降噪嵌在锐化链里被锐化开关连带关闭，是用户报的 bug）。接线层验证：
+        // run_isp（decode_any 同一条桥）按 cfg 组 pipe，denoise 站独立登记
+        let cfg = {
+            let mut c = IspConfig::OFF;
+            c.denoise = crate::isp::DenoiseConfig {
+                enable: true,
+                guided_strength: 50.0,
+                guided_radius: 2,
+                ..crate::isp::DenoiseConfig::default()
+            };
+            c
         };
         // 带噪平坦图：随机点噪声被导向滤波压掉
         let mut img = image::RgbaImage::new(64, 64);
@@ -3547,17 +2198,31 @@ mod tests {
             }
         }
         let before = img.clone();
-        let after = sharpen_full(image::DynamicImage::ImageRgba8(img), &cfg)
-            .0
-            .to_rgba8();
-        assert_ne!(before.as_raw(), after.as_raw(), "锐化关时降噪仍应生效");
-        // 关闭档（全关）零开销直通
-        let (same, mask) = sharpen_full(
-            image::DynamicImage::ImageRgba8(before.clone()),
-            &SharpenCfg::OFF,
+        let after = run_isp(
+            &image::DynamicImage::ImageRgba8(img),
+            &cfg,
+            Tier::Raw,
+            None,
+        )
+        .unwrap();
+        let diff = before
+            .pixels()
+            .zip(after.pixels.iter())
+            .filter(|(a, b)| a.0[0] != b.r() || a.0[1] != b.g() || a.0[2] != b.b())
+            .count();
+        assert!(diff > 64 * 64 / 10, "锐化关时降噪仍应生效: diff={diff}");
+        // 全关档（Raw tier）：pipe 为空 → Err（调用方零开销直通原路径）
+        assert!(
+            run_isp(
+                &image::DynamicImage::ImageRgba8(before),
+                &IspConfig::OFF,
+                Tier::Raw,
+                None
+            )
+            .unwrap_err()
+            .contains("pipe 为空"),
+            "全关应零开销直通"
         );
-        assert_eq!(same.to_rgba8().as_raw(), before.as_raw(), "全关应原样返回");
-        assert!(mask.is_none(), "全关不应产出 shoot 掩码");
     }
 
     /// 内存中生成 PNG 字节
@@ -3613,7 +2278,7 @@ mod tests {
             false,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3666,7 +2331,7 @@ mod tests {
             false,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3701,7 +2366,7 @@ mod tests {
             false,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3730,7 +2395,7 @@ mod tests {
             false,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3761,7 +2426,7 @@ mod tests {
             false,
             2.0,
             "anim2.webp",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3802,7 +2467,7 @@ mod tests {
             true,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3830,7 +2495,7 @@ mod tests {
             true,
             1.5,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3856,7 +2521,7 @@ mod tests {
             false,
             2.0,
             "t.png",
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -3890,6 +2555,7 @@ mod tests {
                         class: IoClass::Decode,
                         max_dim: 0,
                         factor: 1.0,
+                        isp: IspConfig::OFF,
                         native_limit: 0,
                         orient_override: None,
                     },
@@ -4137,7 +2803,7 @@ mod tests {
         let missing = || ImageSource::File(std::path::PathBuf::from("definitely_missing.png"));
         // ① 未命中：真源读提交调度器——缺失文件读秒败（FullFailed），自旋
         // 等待收尾（毫秒级）
-        svc.request_full((9, 9), missing(), "t.png", SharpenCfg::OFF);
+        svc.request_full((9, 9), missing(), "t.png", IspConfig::OFF);
         assert!(svc.is_full_pending((9, 9)));
         loop {
             svc.poll();
@@ -4161,6 +2827,7 @@ mod tests {
                 class: IoClass::Decode,
                 max_dim: 0,
                 factor: 1.0,
+                isp: IspConfig::OFF,
                 native_limit: 0,
                 orient_override: None,
             },
@@ -4178,7 +2845,7 @@ mod tests {
             gen: g2,
         });
         svc.poll();
-        svc.request_full((9, 8), missing(), "t2.png", SharpenCfg::OFF);
+        svc.request_full((9, 8), missing(), "t2.png", IspConfig::OFF);
         assert!(svc.is_full_pending((9, 8)), "命中 full 应直接开工");
         assert_eq!(
             svc.sched.queued(IoClass::Decode),
@@ -4215,6 +2882,7 @@ mod tests {
                 class: IoClass::Decode,
                 max_dim: 0,
                 factor: 1.0,
+                isp: IspConfig::OFF,
                 native_limit: 0,
                 orient_override: None,
             },
@@ -4268,7 +2936,7 @@ mod tests {
             4096,
             false,
             2.0,
-            &SharpenCfg::OFF,
+            &IspConfig::OFF,
             0,
         )
         .unwrap();
@@ -4353,6 +3021,7 @@ mod tests {
                         class: IoClass::Decode,
                         max_dim: 0,
                         factor: 1.0,
+                        isp: IspConfig::OFF,
                         native_limit: 0,
                         orient_override: None,
                     },
@@ -4503,6 +3172,7 @@ mod tests {
                 class: IoClass::Decode,
                 max_dim: 0,
                 factor: 1.0,
+                isp: IspConfig::OFF,
                 native_limit: 0,
                 orient_override: None,
             },
@@ -4533,6 +3203,7 @@ mod tests {
                 class: IoClass::Decode,
                 max_dim: 0,
                 factor: 1.0,
+                isp: IspConfig::OFF,
                 native_limit: 0,
                 orient_override: None,
             },
@@ -4564,7 +3235,7 @@ mod tests {
             token: 0,
         });
         let src = ImageSource::File(std::path::PathBuf::from("nowhere.bin"));
-        svc.dispatch_full((9, 1), src, "u.png", SharpenCfg::OFF);
+        svc.dispatch_full((9, 1), src, "u.png", IspConfig::OFF);
         assert!(
             svc.full_pending
                 .as_ref()

@@ -596,32 +596,27 @@ impl App {
         // 清理上次中断解压留下的 .part 半截文件
         cache::cleanup_partial(&cache::cache_dir(&cfg));
         // 图片高清升级配置回显：改 config 调阈值/增强链后，启动即可确认生效
+        // （pipe 站序按 full 档组装打印——所见即实际执行链）
         tracing::info!(
-            "图片高清升级: 阈值×{:.2} 锐化 {}{}",
+            "图片高清升级: 阈值×{:.2} pipe[full] {:?}",
             cfg.image.image_full_threshold,
-            if cfg.image.image_full_sharpen {
-                "开"
-            } else {
-                "关"
-            },
-            if cfg.image.image_full_sharpen {
-                format!(
-                    "(amount {:.2} σ{:.1} 降噪{}[{}] 双边s{:.0} 导向s{:.0}r{})",
-                    cfg.image.image_full_sharpen_amount,
-                    cfg.image.image_full_sharpen_sigma,
-                    if cfg.image.image_full_denoise {
-                        "开"
-                    } else {
-                        "关"
-                    },
-                    cfg.image.image_full_denoise_algo,
-                    cfg.image.image_full_bilateral_strength,
-                    cfg.image.image_full_guided_strength,
-                    cfg.image.image_full_guided_radius
-                )
-            } else {
-                String::new()
-            }
+            crate::isp::build_pipe(
+                crate::isp::PixelFormat::Rgb8,
+                crate::isp::PixelFormat::Rgb8,
+                &cfg.isp,
+                crate::isp::Tier::Full,
+            )
+            .map(|p| p.names())
+            .unwrap_or_default()
+        );
+        tracing::info!(
+            "[isp] 锐化 {} amount {:.2} σ{:.1} | 降噪 {} {} | 防振铃 {}",
+            if cfg.isp.sharpen.enable { "开" } else { "关" },
+            cfg.isp.sharpen.amount,
+            cfg.isp.sharpen.sigma,
+            if cfg.isp.denoise.enable { "开" } else { "关" },
+            cfg.isp.denoise.algo_str,
+            if cfg.isp.antiring.enable { "开" } else { "关" },
         );
         let img_cap = cfg.image.image_cache_count.max(1);
         // per-file 显示对比度（W/S 快捷键）：App 与 ImageService 共享同一
@@ -631,6 +626,7 @@ impl App {
             std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
         let orig_budget = (cfg.image.image_orig_cache_mb.clamp(64, 4096) as usize) * 1024 * 1024;
         let io = crate::iosched::IoScheduler::new(&cfg.io);
+        let isp_cfg = cfg.isp.clone();
         let app = Self {
             cfg,
             archive: None,
@@ -648,7 +644,8 @@ impl App {
                 contrast_map.clone(),
                 orig_budget,
                 io.clone(),
-            ),
+            )
+            .with_isp(isp_cfg),
             img_fallback: std::collections::HashSet::new(),
             img_view: ImgView::default(),
             img_viewport: egui::Rect::NOTHING,
@@ -735,6 +732,7 @@ impl App {
             std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
         let orig_budget = (cfg.image.image_orig_cache_mb.clamp(64, 4096) as usize) * 1024 * 1024;
         let io = crate::iosched::IoScheduler::new(&cfg.io);
+        let isp = cfg.isp.clone();
         Self {
             cfg,
             archive: None,
@@ -746,7 +744,8 @@ impl App {
             gl: None,
             egui_ctx: ctx.clone(),
             player: None,
-            img: ImageService::new(ctx.clone(), img_cap, contrast_map.clone(), orig_budget, io.clone()),
+            img: ImageService::new(ctx.clone(), img_cap, contrast_map.clone(), orig_budget, io.clone())
+                .with_isp(isp),
             img_fallback: std::collections::HashSet::new(),
             img_view: ImgView::default(),
             img_viewport: egui::Rect::NOTHING,

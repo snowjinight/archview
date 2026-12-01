@@ -15,6 +15,9 @@ mod console;
 // 在 ui/ 内接入，三壳共用 encode::mod（doc/架构设计/15_encode引擎.md §15.5）
 mod encode;
 mod imgview;
+// ISP 算法层：像素算法纯函数 + 固定拓扑 pipe（无 IO/UI/config 依赖，
+// doc/架构设计/23_ISP算法层与RAW软解管线.md）；imgview 与 raw 软解共用
+mod isp;
 // 统一 IO 代理读调度层：优先级队列 + 读线程池（解码 > 预取 > 评级，
 // doc/架构设计/19_IO代理读重构.md；17 号为历史发牌模型档案）
 mod iosched;
