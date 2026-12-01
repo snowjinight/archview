@@ -1,0 +1,715 @@
+# 23. ISP 算法层与 RAW/YUV 软解管线
+
+> 状态：**设计定稿（2026-12-01 讨论定案，决议 #1~#23 全记录，未实施）**。本节
+> 回答三个问题：raw 软解像素算法放哪、
+> 什么时候绕开 mpv 走软解、imgview 的观感增强链如何与 raw 共享一份算法实现。
+> 前置阅读：[§13.6](13_渲染架构迁移.md)（RAW 媒体链路）、[§13.4](13_渲染架构迁移.md)
+> （图片纹理浏览器 + 观感增强链）、[§16](16_多图对比视图.md)（raw 软解入栏）。
+
+## 23.1 动机与边界
+
+### 现状
+
+raw dump 有三条消费链路，像素所在的域各不相同：
+
+| 链路 | 像素位置 | 位深处理 | 能否插算法 |
+|---|---|---|---|
+| mpv rawvideo demuxer（单图/视频态，[§13.6](13_渲染架构迁移.md)） | ffmpeg 内部（GPU） | bayer16→RGB 写死 `>>8`；低对齐数据靠流层 `bit_shift` 左移补救 | 否 |
+| `rawdec::convert_frame`（对比视图软解 + 直方图） | CPU `Vec<u8>` | 转换器内 `>>8` | 是，但无插入点 |
+| encode 引擎（[§15](15_encode引擎.md)） | mpv 原样 rawvideo → 编码器 | 同 mpv | 否 |
+
+`convert_frame` 的结构是 `shift_u16_le → {格式 match → RGB8} → contrast LUT → Histogram`，
+其中 `bayer16le_to_rgb` 一步到位出 RGB8：位深归一、去马赛克、色彩变换压在
+一个函数里，中间没有可插入点；nv12 / yuv420p 同样一步到 RGB8。想对 raw 做
+任何图像处理（黑电平、白平衡、Y 域锐化、色度降噪…），目前没有落点。
+
+另一边，imgview 的观感增强链（[§13.4](13_渲染架构迁移.md)：降噪 / unsharp /
+白边抑制 / antiring）已经是**按域隔离的纯函数**（Y 平面单通道算法 → RGB 域
+回写），但散在 `imgview.rs` 内，以 `image::GrayImage` / `RgbaImage` 为载体，
+rawdec 无法复用。
+
+### 目标
+
+1. **rawdec 退为纯输入源**：只负责"从容器/文件取出一帧的原始采样 + 布局
+   元数据"，不做任何像素运算（含位深归一）；
+2. **算法层独立、按输入像素格式分目录**：`bayer` / `yuv444` / `rgb` / `yuv420`
+   各自成模块，每个算法只声明一种输入格式；pipe 任意进任意出、每站独立 bypass；
+3. **算法启用时 raw 走软解**：config 中为某预设启用了任何像素算法 ⇒ 该类文件
+   不再走 mpv，走软解纹理路径；
+4. **imgview 与 raw 共享同一份算法实现**：锐化 / 降噪 / antiring 只有一份代码，
+   两条链路调用同一函数。
+
+### 非目标（本节不做）
+
+- 不做**用户可重排**的管线顺序 / 插件注册机制——站之间有硬依赖（见 23.3.3
+  固定拓扑）；但 `Stage` trait + 任意 entry/exit + 每站独立 bypass **是**本方案
+  的核心（用户决议：pipe 概念是灵活性前提）；
+- 不做 16bit 全链路（HDR / tone mapping）：demosaic 直接输出 Rgb8 进 RGB 域
+  （用户提供的 CFA 算法即以此签名为准），与现有 imgview 链路对齐；16bit 只
+  存在于 Bayer16 入口平面；
+- 不改 mpv 路径与 encode 引擎（它们继续吃 ffmpeg 的 `>>8`，`bit_shift` 继续
+  服务于它们）。
+
+## 23.2 分层与模块边界
+
+```mermaid
+flowchart LR
+    subgraph src["src/"]
+        direction TB
+        rawdec["rawdec.rs<br/>（输入源）<br/>预设校验 · 帧寻址 · CFA 探测<br/>→ PixelData"]
+        isp["isp/<br/>（算法层：无 IO、无 UI、无 config 依赖）<br/>Stage trait · build_pipe"]
+        imgview["imgview.rs<br/>（图片服务：解码调度 · LRU · 看门狗）"]
+        ui["ui/compare.rs · extract.rs<br/>（消费者：路由 · 参数注入 · 帧游标）"]
+    end
+    rawdec -->|"PixelData::Bayer16 / Yuv420 / Rgb8"| isp
+    imgview -->|"PixelData::Rgb8（entry）"| isp
+    isp -->|"ColorImage + Histogram"| imgview
+    ui --> imgview
+```
+
+| 模块 | 职责 | 依赖 |
+|---|---|---|
+| `rawdec.rs` | 预设解析 / 整除校验 / 文件名兜底 / CFA 探测 / `read_frame_bytes` / 探针 / 服务状态机 | config、vfs、iosched |
+| `isp/` | 全部像素算法。**纯函数**：输入平面 + 参数，输出平面。不读文件、不读 config、不依赖 egui（`ColorImage` 转换放 imgview 侧） | 仅内部 `Plane<T>` |
+| `imgview.rs` | 解码调度 / 两档纹理 / LRU / 看门狗 / 预取；从 config 组装 `IspParams`；调用 isp | config、isp、iosched |
+| `ui/` | 路由决策（走 mpv 还是软解）、per-file 参数注入、帧游标驱动 | — |
+
+**算法层目录结构**（按**输入格式**分目录，不按"域"分——见 23.3）：
+
+```text
+isp/
+  mod.rs        PixelFormat / PixelData / IspParams / RawIspParams + build_pipe（站序列组装）
+  plane.rs      平面类型：Bayer16 / Rgb8 / Yuv444 / Yuv420 / Yuv400 + 桥接 image crate 的转换
+  csc/          色彩空间转换（每变换一文件）
+    rgb8_to_yuv444.rs    无损正变换（23.3.2 方案 A）
+    yuv444_to_rgb8.rs    无损逆变换
+    up420_to_444.rs      色度上采样（Yuv420 → Yuv444，有损方向）
+    up400_to_444.rs      Yuv400 → Yuv444（U=V=128 填充，无损；gray16le 位深归一在此顺带完成）
+  bayer/        Bayer16 输入
+    black_level.rs
+    wb.rs
+    demosaic.rs  bilinear 占位 → 后续整体替换为外部 CFA 算法；位深归一并入本站
+  yuv444/       Yuv444 输入——全部只改目标平面（默认 Y），其余平面直通
+    denoise_guided.rs
+    denoise_bilateral.rs
+    sharpen.rs
+  rgb/          Rgb8 输入
+    contrast.rs
+    antiring.rs
+    resize.rs
+    ccm.rs
+  yuv420/       Yuv420 输入：色度降噪（后续）；Y 平面算法经 Yuv444 适配层复用 yuv444/
+```
+
+**文件粒度约定**（用户决议 2026-12-01）：**每个算法一个 rs 文件**，按输入格式
+分目录；一个文件 = 一个 Stage 实现，站名即文件名。新增算法 = 新增一个文件 +
+在 `build_pipe` 拓扑表登记一行，不动其他文件。
+
+**依赖方向不变量**：`isp` 不依赖 `config` / `egui` / `imgview` / `rawdec`。
+参数以 `IspParams` 值传入，由 imgview 从 config 组装一次。算法层可以在没有 UI
+的测试里直接跑；encode 引擎未来接入也零改动。
+
+## 23.3 算法层的 pipe 模型
+
+### 23.3.1 五种输入格式，一个 pipe
+
+算法不按"域"分类，按**输入像素格式**分类。isp 层认识五种像素格式：
+
+| 格式 | 来源 | 平面构成 | 可无损转到 |
+|---|---|---|---|
+| `Bayer16` | raw dump（CFA 排列 + 有效位深） | 单平面 u16 | 仅经 demosaic → `Rgb8`（有损：插值 + 位深归一） |
+| `Rgb8` | demosaic 输出、image crate 解码、rgb24 dump | 三通道交织 | `Yuv444`（**无损**，23.3.2） |
+| `Yuv444` | RGB 经 CSC；Yuv420/Yuv400 经入口转换 | Y / U / V 三平面同尺寸 | `Rgb8`（**无损**） |
+| `Yuv420` | nv12 / yuv420p dump | Y 全尺寸 + U/V 半尺寸 | `Yuv444`（有损方向不可逆：色度已丢） |
+| `Yuv400` | gray / gray16le dump（纯灰度，Y 通道 8bit） | 单平面 Y | `Yuv444`（**无损**：U=V=128 填充；逆变换 R=G=B=Y 精确） |
+
+**Gray 与 luma 都是 Yuv444 的子集**：Gray = `Yuv444 { U=V=128 }`；imgview 的"Y 平面"
+= `Yuv444` 的 Y 通道。所以 `bilateral` / `guided` / `unsharp` 不需要"luma 域"概念
+——它们是 **Yuv444 输入、只改 Y 平面、输出 Yuv444** 的算法，对 Gray 和 RGB 来的
+Y 一视同仁。
+
+**pipe 语义**：
+
+```rust
+pub trait Stage {
+    /// 本站消费的像素格式（pipe 组装时按此匹配前级输出）
+    fn input(&self) -> PixelFormat;
+    /// 本站产出的像素格式（通常 = input；demosaic 是 Bayer16 → Rgb8 的例外）
+    fn output(&self) -> PixelFormat;
+    /// bypass = 参数全默认 / 算法关闭 / 该站对当前输入不适用；pipe 跳过不调用
+    fn bypass(&self, params: &IspParams) -> bool;
+    fn run(&self, px: PixelData, params: &IspParams) -> PixelData;
+}
+pub enum PixelData {
+    Bayer16(Bayer16), Rgb8(Rgb8), Yuv444(Yuv444), Yuv420(Yuv420), Yuv400(Yuv400),
+}
+```
+
+- **前级输出 = 后级输入**：pipe 是 `Vec<Box<dyn Stage>>` 顺序执行，组装时校验
+  相邻站的 `output == input`（编译期不保证，运行时 debug_assert；实际由
+  `build_pipe(entry: PixelFormat, exit: PixelFormat, params)` 按固定拓扑生成，
+  见 23.3.3）；
+- **任意进、任意出**：调用方指定 entry 格式和 exit 格式，pipe 只包含两者之间
+  路径上的站。raw bayer 从 `Bayer16` 进，imgview 从 `Rgb8` 进，直方图从 `Yuv444`
+  出，显示从 `Rgb8` 出；
+- **每站独立 bypass**：参数关闭或输入不适用即跳过，零开销。唯一联动：
+  `antiring` 依赖 `sharpen` 产出的 shoot 掩码（现有设计），sharpen 关则 antiring
+  无掩码直通——这是数据依赖不是开关联动，在 `rgb::antiring` 的 `bypass` 里
+  读前级掩码是否存在。
+
+### 23.3.2 无损 RGB8 ↔ YUV444（pipe 可信中转的前提）
+
+imgview 的放大链要在 `Yuv444` 里只动 Y，然后**无损**回到 RGB——如果往返有
+取整损失，每过一次 pipe 画面就漂一次，"从中间进"就不可信。现有两套系数
+（`luma_plane` 整数正变换有取整、`nv12_to_rgb` 浮点逆变换）**不互逆**，不能
+直接复用。
+
+定义（BT.601 full-range，8bit）：
+
+```text
+正变换（RGB → YUV）:   Y = ( 299·R + 587·G + 114·B) / 1000                （整数除，舍位丢失）
+                       U = Cb − 128, V = Cr − 128                           （有符号，范围 −128..127）
+逆变换（YUV → RGB）:   R = Y + 1.402·V
+                       G = Y − 0.344136·U − 0.714136·V
+                       B = Y + 1.772·U
+```
+
+整数正变换不可逆的根源是 `/1000` 的舍位。**改为可逆整数变换**（YUV 使用
+16bit 中间精度或定点 8.8）即可往返无损：
+
+| 方案 | 做法 | 往返 | 成本 |
+|---|---|---|---|
+| **A. 定点 8bit + 带余数**（推荐） | 正变换保留除法余数 `rem ∈ 0..999`，与 Y 一起存储（Y 平面 u16：高 8 位 Y、低 10 位余数）；逆变换用余数精确还原 | 无损 | Y 平面 u16（内存 ×2），算法只读高 8 位 |
+| B. 浮点 f32 平面 | Yuv444 三平面全 f32 | 无损（f32 精度足够） | 内存 ×4，luma 算法需 f32 变体 |
+| C. 接受 ±1 损失 | 现有整数正变换 + 浮点逆变换 | ±1 级 | 零改动 |
+
+**推荐 A**：luma 算法读 Y 的高 8 位（与现有 8bit 语义完全一致，`shoot_v`、
+strength 量纲不变），写回时只改高 8 位、保留余数——**算法改了 Y 值后，余数
+对应的是旧 Y，逆变换用新 Y + 旧余数**，这不影响无损性：余数只用于把"被算法
+改过的 Y"还原成 RGB，改过的 Y 本身就是新值，RGB 侧按新 Y 重建即可。真正需要
+无损的是"Y 没被改的像素"（算法 bypass 或 Δ=0），这些像素余数与 Y 配对原样
+往返。方案 A 对 U/V 同理（U/V 范围 −128..127 整数已精确，无需余数——U/V 由
+整数矩阵直接得出，正变换时无除法）。
+
+> 这段是设计意图，具体定点格式（余数位宽、U/V 的舍入）在阶段 0 实现时以
+> `rgb8 → yuv444 → rgb8` 逐像素相等的单测钉死，测试即规格。
+
+### 23.3.3 pipe 拓扑（固定，不开放配置）
+
+虽然每站可独立 bypass，但**站的顺序是固定的**——没有需求支持用户重排：
+
+```text
+Bayer16 ─→ [black_level] ─→ [wb] ─→ [demosaic] ─→ Rgb8
+                                                     │
+Yuv420 ─→ [chroma_denoise] ─→ [up420→444] ────────→ Yuv444
+                                                     │
+Yuv400 ─→ [up400→444（U=V=128 填充）] ────────────→ Yuv444
+                                                     │
+Rgb8 ─→ [csc: rgb8→yuv444] ──────────────────────→ Yuv444
+                                                     │
+                                     ┌────────────────────────────────────────┐
+                                     ▼
+                   Yuv444 ─→ [denoise] ─→ [sharpen] ─→ [csc: yuv444→rgb8] ─→ Rgb8
+                                                                              │
+                                     ┌────────────────────────────────────────┐
+                                     ▼
+                   Rgb8 ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ [contrast] ─→ Rgb8（出口）
+```
+
+demosaic 站**直接输出 Rgb8**（插值 + 位深归一一体，签名 `Bayer16 → Rgb8`）——
+这是为对齐后续替换的外部 CFA 算法（用户决议 2026-12-01：用户提供输入 bayer
+raw、输出 RGB888 的 demosaic），pipe 其余部分对该替换零感知。
+
+`build_pipe(entry, exit, params)` 按这张图取 entry→exit 路径上的站，过滤掉
+bypass 站。三个消费者的路径：
+
+| 消费者 | entry | exit | 经过站 |
+|---|---|---|---|
+| raw dump 软解 | `Bayer16` / `Yuv420` / `Yuv400` / `Rgb8`（按 dump 格式） | `Rgb8` | 全路径 |
+| imgview 图片放大 | `Rgb8`（image crate 解码后） | `Rgb8` | csc → denoise → sharpen → csc → resize → antiring |
+| 直方图 | 任意 | `Yuv444`（取 Y 算亮度直方图；R/G/B 直方图从 Rgb8 出） | 至 csc 止 |
+| encode 引擎（未来） | `Bayer16` | `Rgb8` → 编码器 | 全路径，不做 resize/antiring |
+
+### 23.3.4 平面类型（`isp::plane`）
+
+```rust
+pub struct Plane<T> { pub w: u32, pub h: u32, pub stride: u32, pub data: Vec<T> }
+pub struct Bayer16 { pub w: u32, pub h: u32, pub layout: Cfa, pub bits: u32, pub data: Plane<u16> }
+pub struct Rgb8    { pub w: u32, pub h: u32, pub data: Vec<u8> }    // RGBRGB… 紧凑
+pub struct Yuv444  { pub w: u32, pub h: u32, pub y: Plane<u16>, /* 高 8 位 Y + 低 10 位余数 */ pub u: Plane<i16>, pub v: Plane<i16> }
+pub struct Yuv420  { pub w: u32, pub h: u32, pub y: Plane<u8>, pub u: Plane<u8>, pub v: Plane<u8> }
+pub struct Yuv400  { pub w: u32, pub h: u32, pub y: Plane<u8> }   // 纯灰度（gray/gray16le dump）
+pub enum Cfa { Rggb, Bggr, Grbg, Gbrg }
+```
+
+**与 `image` crate 的桥接**（imgview 侧）：
+
+| 方向 | 转换 | 成本 |
+|---|---|---|
+| `RgbaImage` → `Rgb8` | 剥 alpha，`Vec<u8>` 3 通道交织 | O(n) |
+| `Rgb8` → `ColorImage` | `Color32::from_rgb` 逐像素（现有 `convert_frame` 末尾） | O(n) |
+| `Plane<u8>` ↔ `GrayImage` | `into_raw` / `from_raw` 零拷贝 | 0 |
+
+**为什么 Y 平面算法不泛型到 u16 精度**：sharpen 的 `shoot_v` 与白边抑制 LUT 是
+256 项 8bit 查表，`bilateral` / `guided` 的 strength 量纲是"8bit 亮度级"。算法读
+Yuv444.y 的**高 8 位**、写回高 8 位——精度语义与现有 imgview 完全一致。16bit
+只存在于 Bayer16（RAW 入口）和 Y 的余数位（CSC 无损中转），不进算法。
+
+## 23.4 rawdec 的终点：直接产出 isp 的入口像素格式
+
+rawdec 对算法层的全部接口就是 `isp::PixelData` 的一个变体——**容器已解、
+bit_shift 未做、一个像素运算都没发生**。rawdec 不定义自己的平面类型，直接
+构造 isp 的 `Bayer16` / `Yuv420` / `Rgb8`：
+
+| dump pixfmt | rawdec 产出 | 说明 |
+|---|---|---|
+| `bayer_*16le`（含 auto 已落定） | `PixelData::Bayer16` | `bits = 16 − bit_shift`，layout 由 pixfmt 映射 |
+| `nv12` / `yuv420p` | `PixelData::Yuv420` | 两种布局统一为 Y / U / V 三平面（nv12 的交错 UV 拆开） |
+| `rgb24` | `PixelData::Rgb8` | 字节序已是 R,G,B，零拷贝直通 |
+| `gray` / `gray16le` | `PixelData::Yuv400`（单平面 Y，8bit；gray16le 的位深归一在入口站 `up400→444` 顺带完成） | 决议 #7：新增 Yuv400 类型，语义精确（Yuv444 的 U=V=128 子集），不做 Rgb8 三通道复制 |
+
+**位深语义决策**：`bits = 容器位数 − bit_shift`（12bit 低对齐存 16bit 容器 →
+`bits = 12`），数据保持**存储原值**，位移由 `bayer::demosaic` 站在位深归一时按
+`(v << (16 − bits)) >> 8` 一次完成。理由：
+
+1. `bit_shift` 的存在是因为 ffmpeg bayer16→RGB 写死 `>>8`——它是 **mpv 路径的
+   workaround**（流层 `ShiftReader`），软解路径知道 `bits` 后不需要它；
+2. 探针 `probe_raw_pixel` 读的就是未位移原值且 `bits = 16 − bit_shift`，软解
+   路径对齐后两条路径对"原值"的定义统一；
+3. 顺手修一个现存不一致：`convert_frame` 对 `gray16le` 调 `gray16le_to_rgb(&data, 0)`
+   把 shift 丢了（mpv 路径生效、软解路径不生效，同一文件两处显示不同）。
+
+位深归一并入 `bayer::demosaic` 站（插值 + 归一一体，与外部 CFA 算法签名对齐）。
+
+## 23.5 三条消费路径（同一 pipe，不同 entry/exit）
+
+### 23.5.1 图片路径（imgview，entry = Rgb8，exit = Rgb8）
+
+```mermaid
+flowchart LR
+    dyn["image::DynamicImage"] -->|"剥 alpha"| r0["Rgb8"]
+    r0 --> c1["csc::rgb8→yuv444<br/>（无损）"]
+    c1 --> dn["yuv444::denoise<br/>（只改 Y）"]
+    dn --> sh["yuv444::sharpen<br/>（只改 Y，产 shoot 掩码）"]
+    sh --> c2["csc::yuv444→rgb8<br/>（无损）"]
+    c2 --> rs["rgb::resize<br/>Lanczos ×factor"]
+    sh -.->|"shoot 掩码"| ar
+    c2 -.->|"src"| ar["rgb::antiring"]
+    rs --> ar
+    ar --> out["Rgb8 → ColorImage"]
+```
+
+与现状的结构差别：`sharpen_full` 的"整数 Y 提取 + Δ 回写"被无损 CSC 替代
+——像素值层面结果**不再保证逐位相等**（现有正变换有取整，新路径没有），
+但观感等价或更优（少一次舍入）。现有 imgview 单测中依赖"Δ 回写"精确数值的
+断言需按新路径重写，行为类断言（压噪、保边、白边抑制方向）保留。
+
+### 23.5.2 raw 路径（entry = dump 格式，exit = Rgb8）
+
+**两个消费者共用本节 pipe 与同一份参数**（用户决议 2026-12-01）：分栏对比视图
+软解（`convert_frame` 路径）与单栏软解（`ImageSource::Raw`，23.8）只是请求
+入口不同，算法层完全同一条 pipe、同一份 `IspParams` / `RawIspParams`——
+否则同一帧在两个视图里观感不同。
+
+```mermaid
+flowchart LR
+    subgraph bayer["Bayer16 入口"]
+        b1["bayer::black_level"] --> b2["bayer::wb"] --> b3["bayer::demosaic<br/>→ Rgb8（bilinear 占位）"]
+    end
+    subgraph yuv["Yuv420 / Yuv400 入口"]
+        y1["csc::up420→444"]
+        g1["csc::up400→444<br/>（U=V=128 填充）"]
+    end
+    subgraph rgbin["Rgb8 入口"]
+        p0["直通"]
+    end
+    b3 --> j["Rgb8"]
+    p0 --> j
+    j --> c1["csc::rgb8→yuv444"]
+    c1 --> dn["yuv444::denoise"]
+    y1 --> dn
+    g1 --> dn
+    dn --> sh["yuv444::sharpen"] --> c2["csc::yuv444→rgb8"] --> ct["rgb::contrast → Rgb8"]
+```
+
+Yuv420 入口经 `up420→444` 后**直接进 denoise**（不经 rgb8 中转——Yuv444 →
+Rgb8 → Yuv444 往返虽无损但白付两次 CSC）；Yuv400 入口同理经 `up400→444`
+（U=V=128 填充，无损）直达 denoise；`build_pipe` 按"格式相同即跳过
+转换站"规则自动省掉。Bayer 与 Rgb8 入口在 `Rgb8` 汇合后走 csc → denoise →
+sharpen → csc。
+
+**Y 定义一致性**：图片路径的 Y 由 `csc::rgb8→yuv444` 算出，raw Yuv420 路径的 Y
+是文件原值——两者都是 BT.601 full-range 8bit 亮度，`yuv444::*` 算法对二者
+一视同仁。这是 pipe 模型的自然结果，不再需要单独的"不变量"条款；但仍需单测
+钉死 `csc` 的 Y 与 `nv12_to_rgb` 老路径的 Y 在中性灰上一致。
+
+**demosaic 占位与替换计划**（用户决议 2026-12-01）：现有 `bayer16le_to_rgb`
+双线性（每相位 1/d² 加权邻点）仅作**占位实现**；用户后续提供自定义 CFA 算法
+（输入 bayer raw、输出 RGB888），届时整体替换 `bayer::demosaic` 站内部实现——
+站签名 `Bayer16 → Rgb8` 已按该接口预留，pipe 其余部分零改动。Malvar 不再
+预留参数位（外部算法到位后按需再议）。
+
+### 23.5.3 直方图（exit = Yuv444）
+
+现有 `Histogram::compute` 从 `ColorImage` 算 R/G/B + 整数 BT.601 亮度。pipe 下
+亮度直方图直接从 `Yuv444.y` 高 8 位统计（零计算）；R/G/B 直方图仍需 Rgb8。
+决策：**直方图继续从出口 Rgb8 算**（现有 `Histogram::compute` 不动），不从
+Yuv444 出——省一条 pipe 路径，亮度 bin 与 R/G/B bin 来源一致。对比视图
+"直方图与显示帧同源"不变量保持。
+
+## 23.6 配置
+
+**原则**：config 是算法层参数的唯一来源；`IspParams` 由 config 段直接 serde
+映射，消费者只负责"组装一次 + 透传"。
+
+### 23.6.1 两张表：全局 `[isp]` 与预设级 `[raw.demux.isp]`
+
+两种参数作用域不同：
+
+- **全局 `[isp]`**：Yuv444 / Rgb8 入口算法的参数（锐化 / 降噪 / 白边抑制 /
+  antiring）——用户对"图片观感"的偏好，与具体文件无关。imgview 与 raw 两条链
+  **必须用同一份**（否则同一张图走两条链锐化程度不同，对比视图失效）；
+- **预设级 `[raw.demux.isp]`**：Bayer16 入口算法的参数（黑电平 / 白电平 / WB /
+  demosaic 算法）——**传感器物理参数**，不同预设（不同机型 dump）值不同，必须
+  per-preset。同一预设内不同文件通常同机型同光照，不做到 per-file UI 调节。
+
+```toml
+[isp]                                 # 全局算法参数（imgview 与 raw 共享）
+sharpen = true                        # yuv444::sharpen 站开关
+sharpen_amount = 0.5
+sharpen_sigma = 1.5
+sharpen_white_edge_curve = [[100,1.0],[150,0.9],[200,0.6],[240,0.3],[255,0.05]]
+sharpen_white_edge_gain = 1.0
+sharpen_white_edge_dilate = 1
+denoise = true                        # yuv444::denoise 站开关
+denoise_algo = "guided"               # "guided" / "bilateral"
+guided_strength = 5
+guided_radius = 1
+bilateral_strength = 10
+antiring = true                       # rgb::antiring 站开关
+resize = true                         # rgb::resize 站开关（imgview 高清档放大；raw 默认关）
+raw_max_pixels = 24_000_000           # 软解分辨率上限，超过走 mpv（23.7）
+dump_shoot = false
+dump_curve = false
+dump_y = false
+dump_enhance = false
+
+[[raw.demux]]
+match = "*.raw"
+pixfmt = "bayer_auto16le"
+bit_shift = 4
+[raw.demux.isp]                       # 预设级：表内嵌表，每条预设独立
+black_level = 0                       # bayer::black_level 站（存储原值单位，扣在位深归一前）
+white_level = 4095                    # 位深归一分母；0 = 按 bits 推满量程
+wb = [1.0, 1.0, 1.0]                  # bayer::wb 站：R/G/B 增益（demosaic 前 per-CFA 通道乘）
+demosaic = "bilinear"                 # 占位实现；后续整体替换为外部 CFA 算法（bayer raw → RGB888）
+```
+
+**键名迁移**：现有 `[image]` 段里 12 个 `image_full_*` 键是算法参数而非图片
+服务参数，搬到 `[isp]` 并去掉前缀。**决策：直接迁移，不保留旧键 alias**——
+config 加载时旧键若仍在 `[image]` 段会被 serde 拒绝（`deny_unknown_fields`）
+或忽略（取决于现有策略），用户需手动把键移到 `[isp]`。配合一次性 WARN 日志
+"检测到旧版 image_full_* 键，请迁移到 [isp] 段（见 config.toml 模板）"。
+`config_edit` 编辑器模板同步更新。`image_full_threshold` 是"何时触发 full 档"
+的服务参数，**留在 `[image]`**。
+
+### 23.6.2 `IspParams` 结构
+
+每个字段对应一个站的开关或参数；站 `bypass()` 读自己那组字段：
+
+| 站 | 字段 | 类型 | 范围 / 枚举 | 默认 |
+|---|---|---|---|---|
+| `yuv444::sharpen` | `sharpen` | bool | — | true |
+| | `sharpen_amount` / `sharpen_sigma` | f32 | 0~2 / 0.1~4 | 0.5 / 1.5 |
+| | `sharpen_white_edge_curve` | `Vec<(f32,f32)>` | x∈(0,255] 递增、y∈[0,1]；空 = 关 | 现有默认曲线 |
+| | `sharpen_white_edge_gain` / `_dilate` | f32 / u32 | clamp [1,1024] / [0,4] | 1.0 / 1 |
+| `yuv444::denoise` | `denoise` | bool | — | true |
+| | `denoise_algo` | enum | guided / bilateral（非法回退 guided + WARN） | guided |
+| | `guided_strength` / `guided_radius` | f32 / u32 | 0~100 / 1~8 | 5 / 1 |
+| | `bilateral_strength` | f32 | 0~100 | 10 |
+| `rgb::antiring` | `antiring` | bool | — | true |
+| `rgb::resize` | `resize` | bool | — | true（imgview）；raw 路径传 false |
+| —（路由） | `raw_max_pixels` | u64 | — | 24M |
+| `dump_*` | bool ×4 | — | false |
+
+`RawIspParams`（预设级）：`black_level: u32`、`white_level: u32`、`wb: [f32;3]`、
+`demosaic: enum {Bilinear}`（占位；外部 CFA 算法接入后扩变体）。非法值回退
+bilinear + WARN。
+
+两组参数均派生 `Hash`（曲线 f32 用 `to_bits()`），参与缓存键（23.9）。
+
+## 23.7 路由：什么时候绕开 mpv
+
+在 `play()` 顶部按扩展名分流的同一位置（[§13.4 路由](13_渲染架构迁移.md)）
+增加条件：
+
+```text
+raw dump 命中预设
+  && soft_decodable(pixfmt)
+  && !build_pipe(entry, Rgb8, params).is_empty()   // 路径上有任一非 bypass 站
+  && w × h ≤ isp.raw_max_pixels                     // 默认 24MP
+  → 软解纹理路径（走 ImageService，见 23.8）
+否则 → mpv rawvideo（现状）
+```
+
+**启用判据就是 pipe 本身**：`build_pipe` 过滤掉 bypass 站后为空 ⇒ 没有任何
+算法要跑 ⇒ 走 mpv（更快、更省内存）。不需要单独的 `isp_enabled_for` 表——
+各站的 `bypass()` 已经封装了"参数是否非默认"的判定：
+
+| 入口 | 默认参数下的非 bypass 站 | 何时全 bypass |
+|---|---|---|
+| Bayer16 | `demosaic`（永远非 bypass——不去马赛克无法显示） | 永不（demosaic 必跑）⇒ bayer dump 在 `raw_max_pixels` 内**总是**走软解 |
+| Yuv420 | `csc::up420→444`、`denoise`、`sharpen`、`csc::yuv444→rgb8`（默认 sharpen/denoise 开） | `sharpen=false && denoise=false` |
+| Yuv400 | `csc::up400→444`、`denoise`、`sharpen`、`csc::yuv444→rgb8`（默认 sharpen/denoise 开） | `sharpen=false && denoise=false` |
+| Rgb8 | `csc` ×2、`denoise`、`sharpen` | 同上 |
+
+> ⚠️ 这意味着默认配置下 24MP 以内的 bayer dump **全部**走软解（现状走 mpv）。
+> 行为变化：mpv 实时播放变为**逐帧翻页浏览**（多帧图片模型，见 23.8）。用户
+> 决议（2026-12-01）："多帧 raw 少，主要是看"。若需恢复 mpv 实时播放，把
+> `raw_max_pixels` 调小（如 2M）即可。
+
+**分辨率阈值 `raw_max_pixels`（默认 24MP）**：软解吞吐是硬约束——24MP 16bit
+一帧 48MB 读 + 百 ms 级计算（23.10），实时播放不可能；软解路径的语义是
+**逐帧翻页浏览**（N 帧 = N 张图片），不是视频。阈值以上的文件继续走 mpv。
+
+**软解失败回退**：与图片纹理解码失败回退 mpv 同款（`img_fallback` 机制，
+[§13.4](13_渲染架构迁移.md)）——软解 Err 落 `ImgEvent::Failed` → UI 回退 mpv
+rawvideo 路径，两侧互为兜底。
+
+**模态归属：路由即模态**（用户决议 2026-12-01）：走软解的 raw **整个归入图片
+域，不留在视频栏**。现状 raw dump 命中预设被 `is_video_ext` 归视频类（视频
+标签页、mpv 渲染、seekbar/音量组、视频键位、`play_adjacent` 视频序列）；软解
+产物走 ImageService → tex-lru → ImgView（图片渲染管线），若分类仍留视频栏，
+会出现"视频页条目打开后无 seekbar、显示帧角标"的割裂状态。规则：
+
+- **分类谓词升级为 routing-aware**：底层 `is_video_ext`（纯扩展名/预设匹配）
+  不动；UI 分类层（标签页归类 `rebuild_view`、`play_adjacent` 导航序列、
+  `is_video_playing` 显隐）增加路由判定——raw 预设命中 **且** 软解条件成立
+  （pipe 非空 + `raw_max_pixels` 内）⇒ 按图片类处理，否则维持视频类；
+- **动态归类**：同一 raw 文件，开算法 → 图片标签页、与图片同序列翻页；关算法
+  或超阈值 → 回视频标签页走 mpv。归类随 config 变化，在 config 加载/修改时
+  重算一次（与现有"预设命中"同级别），不是逐帧抖动；
+- **回退跟随实际渲染域**：软解失败回退 mpv 的瞬间模态切回视频态——与现有
+  mpv 兜底图"渲染域跟随实际后端"模式一致；
+- **对比模式不受影响**：raw 预设命中本就参与对比（标准视频不参与），与路由
+  结果无关。
+
+**探针不受影响**：Alt+点击读存储原值（`probe_raw_pixel`）与是否软解无关，
+继续直读源文件。
+
+## 23.8 软解结果进 imgview 缓存体系
+
+软解产物不另起缓存，而是**作为一张普通解码图片**交给 ImageService：
+
+```mermaid
+sequenceDiagram
+    participant P as App::play（extract.rs）
+    participant I as ImageService（imgview.rs）
+    participant Q as iosched 读线程
+    participant D as isp worker（imgdec 线程）
+    participant U as UI poll()
+
+    P->>P: raw_demux_opts → RawLoad → raw_frame_info（含 ISP 参数）
+    P->>I: request(key, ImageSource::Raw(Arc<RawSeqInfo>), …)
+    I->>Q: submit(IoJob Decode)  read_frame_bytes → PixelData
+    Q-->>I: RawMsg::Plane{key, idx, px}
+    I->>D: spawn "imgdec" → build_pipe(entry, Rgb8, params).run(px) → Decoded::Static
+    D-->>U: ImgMsg::Ready → tex-lru 上传 → 换画
+```
+
+- `ImageSource` 增加变体 `Raw(Arc<RawSeqInfo>)`：携带帧参数（w/h/pixfmt/bits/
+  frame_bytes/frame_count）+ 两份 ISP 参数。ImageService 对这个 source 的"解码"
+  就是 `read_frame_bytes` + `build_pipe(...).run(...)`；
+- **单栏 raw = 多帧图片模型**（用户决议 2026-12-01，修正前一版"复用对比模式
+  路径"的写法——那只是比喻，不真复用）：rawdump 的 N 帧视为 **N 张独立图片**，
+  不当视频处理（mpv 路径当年当视频是因为只有它能实时；软解实时不可达，视频
+  语义没有意义）。因此：**无播放时钟、无跳帧/降帧语义**，`ImgView` 不加任何
+  播放状态；方向键 = 图片翻页——游标 ±1 → 新 key（key 含帧 idx）→ 走与图片
+  翻页同构的 ±1 帧预取链；产物按帧索引进 tex-lru（决议 #5），来回翻帧即命中
+  缓存。分栏对比视图那边维持自己的 `compare_request_raw_frames` 路径不动；
+- **缓存键**：`(archive_id, entry_idx)` 不再够用——同一文件不同帧、不同 ISP
+  参数是不同产物。推荐 ImageService 内部二级表 `HashMap<ImgKey, RawSeqState>`
+  按帧索引（对现有 LRU 代码扰动小，优于扩 ImgKey 元组）。RawSeqState 持有游标、
+  `resolved` CFA 排列缓存、per-seq 的 frames 表（吸收现有 `RawFrameService.frames`）；
+- **LRU 容量语义**：raw 帧纹理进 tex-lru 后与图片共享 `image_cache_count`，
+  24MP RGBA = 96MB 显存/张，默认容量下可接受；**raw 帧不进 full-slot**（没有
+  "原图"可升级，`is_static` 对 raw 返回 false），也不进 orig-lru；
+- **RawFrameService 去向**：其"读源 + 探测 + 状态机"部分被 ImageService 的 Raw
+  变体吸收；`HistService`（单图 Ctrl+H 直方图软解）保留——它服务的是 mpv 路径
+  下的直方图需求，软解路径的直方图随 `Decoded` 一起产出。两者共用
+  `read_frame_bytes` 与 `build_pipe(...).run(...)`。
+
+**per-file contrast 与 ISP 参数的关系**：现有 `contrast_map`（W/S 键）是 RGB 域
+后处理，是 pipe 末端的 `rgb::contrast` 站。它继续走 `RawFrameTex.contrast`
+陈旧判定（哈希入键后自然覆盖），不与 ISP 参数混在一起。
+
+### 23.8.1 单栏态 UI 与快捷键（统一交互模型：←/→=帧、PgUp/PgDn=文件、Space=自动播放）
+
+**用户决议（2026-12-01）：单图态与对比模式共用一套键位模型**，三个键各管一层，
+两个模态同规则：
+
+| 键 | 统一语义 | 单帧 / 无帧时 |
+|---|---|---|
+| ← / → | **帧/序列步进**（手动，细粒度） | **失效**（不再翻文件） |
+| PgUp / PgDn | **翻文件/组**（手动，粗粒度） | — |
+| Space | **自动播放当前上下文最细的活跃序列**（幻灯片/自动翻页开关） | 自动翻文件/组 |
+
+**逐模态展开**：
+
+| 键 | 单图态：多帧 raw 软解 | 单图态：单帧 raw / 普通图片 | 对比模式：含多帧 raw 栏 | 对比模式：纯静态 |
+|---|---|---|---|---|
+| ← / → | **翻帧** | **失效**（行为变化，见下） | 翻帧（现状） | 失效（现状） |
+| PgUp / PgDn | 翻文件 | 翻文件（原 ←/→ 语义迁移至此） | 组滑动（现状） | 组滑动（现状） |
+| Space | **幻灯片逐帧** | 幻灯片翻文件（现状） | **翻帧**（行为变化，见下） | 整组自动翻页（现状） |
+
+> ⚠️ **全局行为变化**（统一模型的直接代价，影响超出 raw）：
+> ① 单图态普通图片浏览时 ←/→ **不再翻文件**（翻图片改用 PgUp/PgDn）；
+> ② 对比模式含多帧 raw 栏时 Space 从"整组自动滑动"变为"翻帧"。两处都是
+> 用户决议换取"所有模态一套心智"的明确取舍；PgUp/PgDn 通道在所有场景恒
+> 可用，粗步进能力无损失。
+
+**←/→ 帧步进语义**：与图片翻页同款按键处理（按下即步进，无 mpv 式 tap/hold
+手势判别）——游标 ±1 → 新 key（key 含帧 idx）→ 命中 tex-lru 即时换画，未命中
+走解码链并触发 ±1 帧预取；钳制 `0..frame_count-1`（与对比模式 `cursor` 钳制
+一致）。按住连发行为与 egui 键盘 repeat 现状一致，不另做手势系统。
+
+**触发条件（确定性，非启发式）**：查当前上下文的帧序列存在性——单图态查
+`RawSeqState.frame_count > 1`（且走软解）；对比模式沿用 `has_multi_frame_raw()`。
+决定 ←/→ 是"翻帧"还是"失效"、Space 的自动播放对象。
+
+**Space 自动播放的尾端行为**：沿用现有幻灯片/自动翻页语义（停止或回卷以
+现有实现为准），不因帧序列另立规则。
+
+**混合会话（部分栏多帧、部分栏单帧）**：Space 与 ←/→ 推进的都是**共享帧
+游标**，各栏按自己的 `frame_count` 钳制（现有机制，[compare.rs](../../src/ui/compare.rs)
+"各栏钳制到 frame_count−1"）——多帧栏逐帧换图，单帧栏钳到 0 恒定显示唯一帧
+（静止，作参考图）。Space 的对象只看会话级判定（≥1 栏多帧 → 翻帧；全单帧 →
+组滑动），单帧栏的存在不改变语义，只是它自己不动。
+
+**UI 呈现**：多帧序列时显示帧位置角标 "帧 3/12"（复用对比模式 badge 心智，
+放单图态现有角标/状态栏位置）；快捷键帮助表显示 "← / → 多帧 raw 帧步进"
+（与 [panels.rs](../../src/ui/panels.rs) 对比模式帮助条目同文案）。帧未解码
+就绪时保持当前帧不闪黑，与图片解码占位同款。
+
+**翻文件语义迁移说明**：所有模态翻文件/组一律 PgUp/PgDn——对比模式本就
+如此；单图态 PgUp/PgDn 本就冗余绑定翻文件，语义零新增，只是 ←/→ 退场后
+升为唯一通道。
+
+## 23.9 缓存键与参数哈希
+
+所有影响像素的参数都必须进缓存键，否则调参后看到的是旧纹理：
+
+```rust
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct IspHash(u64);
+// 参与：IspParams 全字段 + RawIspParams 全字段 + contrast + CFA 排列名 + frame_idx
+```
+
+组装点唯一：imgview `request()` 入口按 `(IspParams, RawIspParams, contrast, layout, idx)`
+计算一次。对比视图 `compare_request_raw_frames` 的 `wants` 元组加入 `IspHash`，
+幂等守卫含哈希——参数变化即重解。
+
+## 23.10 性能预算
+
+24MP 16bit Bayer 一帧（单线程，标量实现）：
+
+| 站 | 估算 | 说明 |
+|---|---|---|
+| 读源 | 介质决定 | 48MB；走 iosched Decode 类（现有） |
+| bayer::black_level + wb | ~15ms | O(n) u16 乘减 |
+| bayer::demosaic (bilinear) | ~110-210ms | 含位深归一 O(n) ~10ms；每像素 2 个插值通道 × ~12 邻点 f32；按相位分 4 趟行处理可 SIMD 化到 ~40ms，本期不做 |
+| csc::rgb8→yuv444 + 逆 | ~30ms | 两次 O(n) 整数矩阵（无损定点版比浮点版略贵） |
+| yuv444::denoise (guided) | ~30ms | 现有 imgview 2K 图实测 ~50ms 含锐化 |
+| yuv444::sharpen | ~50ms | 含 shoot 多尺度方差（积分图 O(n)） |
+| rgb::contrast + Histogram | ~20ms | O(n) |
+| **合计** | **~255-355ms/帧** | 实时不可达，逐帧翻页浏览是设计语义（23.8 多帧图片模型） |
+
+**性能红线**：软解路径不承诺帧率，只承诺"24MP 单帧 ≤ 1s 出图"；超过
+`raw_max_pixels` 的文件自动走 mpv。Yuv420 路径无 demosaic、且 up420→444 后直接
+进 denoise（省一次 CSC），合计 ~130ms，是软解收益最大、成本最低的入口。
+
+## 23.11 实施路线
+
+### 阶段 0：pipe 骨架 + 无损 CSC + 搬算法
+
+- 新建 isp 骨架：`mod.rs`（`Stage` trait / `PixelFormat` / `PixelData` /
+  `build_pipe`，先只实现 Rgb8 → Rgb8 路径）+ `plane.rs` + `csc/` 两文件 +
+  `yuv444/`、`rgb/` 各算法文件（目录结构见 23.2）；
+- **无损 CSC**（23.3.2 方案 A）：`csc::rgb8_to_yuv444` / `yuv444_to_rgb8`，
+  单测 `rgb8 → yuv444 → rgb8` 全 256³ 采样逐像素相等（或至少 10⁶ 随机样本零差）；
+- 把 imgview 的 `denoise_step` / `sharpen_step` / `shoot_*` / `bilateral_3x3` /
+  `guided_denoise` / `box_filter` / `max_dilate` / `antiring*` / `contrast_lut` /
+  `apply_contrast` / `resample` 族搬入对应站，算法读 `Yuv444.y` 高 8 位
+  （`Plane<u16>` → 取高字节视图，与现有 `GrayImage` 逻辑同构）；
+- `SharpenCfg` → `IspParams`（字段改名，`from_cfg` 读 `[isp]` 段；旧键
+  `image_full_*` 从 `ImageConfig` 删除，加载时检测旧键打 WARN）；
+- imgview 的 `finish_static` / `build_full` 改调 `build_pipe(Rgb8, Rgb8, &params)`；
+- 单测：行为类断言保留（压噪 / 保边 / 白边抑制方向），依赖 Δ 回写精确数值的
+  断言按新路径重写；`cargo test` 全绿即阶段完成。
+
+### 阶段 1：Bayer16 / Yuv420 入口 + rawdec 接入
+
+- `bayer/`、`yuv420/` 目录：`black_level.rs` / `wb.rs` / `demosaic.rs`（bilinear
+  占位，签名 `Bayer16 → Rgb8`，位深归一并入；留替换缝给外部 CFA 算法）；
+  `csc/up420_to_444.rs`（双线性色度上采样）、`csc/up400_to_444.rs`（U=V=128
+  填充 + gray16le 位深归一）；
+- rawdec `read_frame_bytes` 末端按 pixfmt 构造 `PixelData::Bayer16 / Yuv420 /
+  Rgb8 / Yuv400`（nv12 交错 UV 拆为 U/V 平面；gray/gray16le → `Yuv400`，决议
+  #7）；`bits = 16 − bit_shift`；顺手修 gray16le shift 丢失；
+- `convert_frame` 改为 `build_pipe(entry, Rgb8, &params).run(px)`；
+- `build_pipe` 补全四条入口（Bayer16 / Yuv420 / Yuv400 / Rgb8）的路径生成；
+- 单测：四 CFA 排列 demosaic 正确性、位深归一 8/10/12bit 各一例、
+  `build_pipe` 四入口 × 两出口的站序列快照。
+
+### 阶段 2：路由切换 + 软解进 ImageService
+
+- `ImageSource::Raw` + `RawSeqState` + 帧游标驱动 + `IspHash` 入键；
+- `play()` 路由加 `!pipe.is_empty() && ≤ raw_max_pixels` 判定；软解失败回退 mpv；
+- 对比视图 `wants` 元组加 `IspHash`；
+- 单测：路由判定矩阵（三入口 × 开关组合 × 阈值边界）、缓存键哈希敏感度
+  （任一参数变更 → 哈希变）、帧游标步进 + 预取链。
+
+### 阶段 3（按需）：Bayer 域参数 + 外部 CFA 算法接入
+
+- `RawIspParams` 预设级配置 + config 模板；
+- 用户提供的 demosaic（输入 bayer raw、输出 RGB888）替换 bilinear 占位站；
+- 到此阶段看 encode 引擎是否需要"软解后编码"（第三个消费者，pipe 复用）。
+
+## 23.12 备选方案与否决理由
+
+| 备选 | 结论 / 否决理由 |
+|---|---|
+| **A. 可配置管线顺序**（config 写 `pipeline = [...]` 用户重排站） | **部分采纳**：`Stage` trait + 任意 entry/exit 采纳（用户决议：pipe 概念是灵活性前提）；**用户重排顺序**否决——站之间有硬依赖（demosaic 必在 wb 后、resize 必在 sharpen 后、antiring 吃 sharpen 掩码），开放顺序等于开放把依赖搞坏。拓扑固定（23.3.3），bypass 独立 |
+| **B. 算法原地放进 rawdec.rs**（扩展 `convert_frame`） | rawdec 已 2200 行、四种职责混合；imgview 无法复用；违背"rawdec 只做输入源" |
+| **C. 16bit 全链路**（算法泛型 `Plane<T>` 全精度） | 参数量纲（strength = 8bit 亮度级）与 256 项 LUT 绑定 8bit；泛型后参数语义随位深漂移。无损 CSC 用"高 8 位 + 余数"绕开：算法只碰 8bit，精度靠余数保住 |
+| **D. 按"域"分目录（luma.rs / yuv.rs 分家）** | **已否决**（用户决议）：Gray 和 luma 都是 Yuv444 子集，分家会让同一算法（如 bilateral）出现 luma 和 yuv 两份入口。按输入格式分目录，一个算法只声明一种输入 |
+| **E. YUV 直接到显示**（GPU shader 做 YUV→RGB） | egui 纹理只吃 RGBA；shader 要自写 PaintCallback 且与 mpv 路径不一致。CSC 是 O(n) 一遍，不是瓶颈 |
+| **F. 软解结果独立缓存**（不进 tex-lru） | 预取 / LRU / 看门狗 / hold 快照全部重写；raw 帧与图片在 UI 层是同一消费者（ImgView 缩放平移），分两套会让"翻页"逻辑分叉 |
+| **G. GPU demosaic**（Bayer 上传单通道 16bit 纹理，GLSL 去马赛克） | 性能最优，但与 mpv render API 共享 GL 上下文、自写 shader 要接管纹理布局；算法迭代（调参）在 GLSL 里远不如 Rust 纯函数可测。CPU 先落地，GPU 版作后续性能项 |
+
+## 23.13 决策记录与待决策点
+
+### 已决（2026-12-01 讨论）
+
+| # | 问题 | 决议 |
+|---|---|---|
+| 1 | 软解路径废弃 `bit_shift` 位移，改 `bits` 元数据 | 同意（23.4） |
+| 2 | `raw_max_pixels` 默认 24MP，大帧 bayer 走软解、翻页浏览 | 同意："多帧 raw 少，主要是看" |
+| 3 | 放大算法（resize / antiring）进 isp，各站独立 bypass | 同意（23.3.3 拓扑含 resize / antiring） |
+| 4 | `[isp]` 键名迁移 | 直接迁移，**不保留 alias**（23.6.1） |
+| 6 | 算法层不按域分、按输入格式分，pipe 任意进任意出 | 采纳（23.3 全节重写） |
+| 13 | 非对比单栏 raw 软解的交互模型 | **多帧图片模型**（用户修正："一栏的对比模式"只是比喻，**不真复用对比模式代码路径**）：rawdump 的 N 帧视为 N 张独立图片，不当视频——无播放时钟、无跳帧/降帧；方向键 = 图片翻页（±1 帧预取同构），帧产物进 tex-lru（23.8） |
+| 14 | 分栏对比与单栏是否同一算法路径 | 是：两个消费入口共用同一 pipe、同一份 `IspParams` / `RawIspParams`（23.5.2） |
+| 15 | demosaic 实现来源 | **占位**：bilinear 先行，站签名 `Bayer16 → Rgb8`（插值 + 位深归一一体）；后续整体替换为用户提供的 CFA 算法（输入 bayer raw、输出 RGB888），pipe 其余零改动；Malvar 不再预留（23.3.3 / 23.5.2） |
+| 16 | isp 层文件粒度 | **每个算法一个 rs 文件**：按输入格式分目录，目录内一文件 = 一个 Stage 实现，站名即文件名（23.2） |
+| 17 | 单栏态 UI 层与快捷键 | **统一交互模型**（单图态与对比模式同规则）：←/→ = 帧步进（**单帧/无帧失效，不再翻文件**）；PgUp/PgDn = 翻文件/组（所有模态）；Space = 自动播放当前上下文最细的活跃序列（单图多帧 raw 逐帧、对比含多帧 raw 栏翻帧、纯静态组滑动；混合会话推进共享游标、单帧栏钳 0 静止）。已标注两处全局行为变化（23.8.1） |
+| 18 | 走软解的 raw 的模态归属 | **路由即模态**：软解 raw 整个归入图片域（标签页 / `play_adjacent` 序列 / 显隐判据），不留在视频栏；底层 `is_video_ext` 不动，UI 分类层升级 routing-aware；归类随 config 动态变（加载时重算）；软解失败回退 mpv 时模态切回视频态（23.7） |
+| 19 | raw 帧是否共享图片 tex-lru（原待决策 #5） | **是**：raw 已归图片域（决议 #18），自然走 tex-lru 与图片共享 `image_cache_count`（23.8） |
+| 20 | gray dump 的入口类型（原待决策 #7） | **新增 `Yuv400` 类型**（纯灰度，Y 通道 8bit，Yuv444 的 U=V=128 真子集）：语义精确、U=V=128 填充无损、逆变换 R=G=B=Y 精确；不做 Rgb8 三通道复制也不做"4:4:4 的 Yuv420"退化（23.3.1 / 23.3.4 / 23.4） |
+| 21 | 无损 CSC 方案（原待决策 #8） | **必须无损**（用户：内存不在乎）：方案 A（定点余数）——无损满足且算法读高 8 位语义不变，无需 f32 重写全部 luma 算法（23.3.2） |
+| 22 | `SharpenCfg` 改名 `IspParams` 是否同 PR（原待决策 #11） | **是**：改名与搬家同 PR（23.11 阶段 0） |
+| 23 | 直方图出口（原待决策 #12） | **从 Rgb8 出**：现有 `Histogram::compute` 不动，R/G/B 与亮度 bin 来源一致（23.5.3） |
+
+### 待决策
+
+无——2026-12-01 讨论全部定案，文档定稿。实施按 23.11 四阶段推进。
