@@ -10,7 +10,7 @@ impl App {
     /// 选中后走 open_path 统一分流（媒体文件 → 所在目录集合并跳转播放，
     /// 与拖入媒体文件同源；见 open_path）
     pub(super) fn open_dialog(&mut self) {
-        let mut exts: Vec<&str> = ["zip", "7z", "rar", "iso"]
+        let mut exts: Vec<&str> = ["zip", "cbz", "7z", "rar", "cbr", "iso"]
             .iter()
             .copied()
             .chain(self.cfg.media.video_extensions.iter().map(|s| s.as_str()))

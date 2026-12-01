@@ -230,13 +230,7 @@ enum Input {
 }
 
 fn is_archive_ext(p: &Path) -> bool {
-    matches!(
-        p.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("zip") | Some("7z") | Some("rar")
-    )
+    crate::vfs::archive_kind(p).is_some()
 }
 
 fn classify(inputs: &[PathBuf]) -> Result<Input, String> {

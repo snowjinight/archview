@@ -48,9 +48,9 @@ pub trait VirtualFile: Read + Seek {
 
 | 实现 | access_mode | 数据通路 | 一句话 | 详读 |
 |---|---|---|---|---|
-| ZipVFS | FastSeek | `zvf://` 流式按需 | deflate seek = 下游续解丢弃 / 上游重开丢弃到目标 | §4.1（编码）、§5 |
+| ZipVFS | FastSeek | `zvf://` 流式按需 | deflate seek = 下游续解丢弃 / 上游重开丢弃到目标（`.cbz` 同路由） | §4.1（编码）、§5 |
 | SevenzVFS | Solid ∨ SingleFile | solid=后台解压会话；独立 folder=单文件按需 | sevenz-rust 只支持顺序解压，`open_entry` 不走 stream_cb | §11 |
-| RarVFS | Solid ∨ SingleFile | 同 7z 分档（unrar 无流式读 API） | solid 走会话 + 条目边界驻留 | §11、§21 |
+| RarVFS | Solid ∨ SingleFile | 同 7z 分档（unrar 无流式读 API） | solid 走会话 + 条目边界驻留（`.cbr` 同路由） | §11、§21 |
 | DirVFS | FastSeek | `zvf://` | 目录 = 媒体集合（本地文件随机访问 O(1)） | §4.2 |
 | IsoVFS | FastSeek | `zvf://` | ISO9660/Joliet + 纯 UDF 2.50 extent 直读 | §4.3 |
 | SingleFileVFS | FastSeek | `zvf://` | 单个落盘文件包装成单条目 VFS（raw bit_shift 桥梁） | §4.5 |
@@ -58,6 +58,17 @@ pub trait VirtualFile: Read + Seek {
 7z/RAR 的解压会话、批边界唤醒、滑窗预取、驻留等慢路径机制不在本节展开——
 见 §11（机制总设计）与 §21（RAR 驻留移植）；本节（§4.4）只记两个实现接入
 trait 的接口行为。
+
+**扩展名 → 实现的路由**（`vfs::archive_kind`，单一真源）：`zip`/`cbz` → ZipVFS，
+`7z` → SevenzVFS，`rar`/`cbr` → RarVFS，`iso` → IsoVFS。漫画书封装 **CBZ / CBR
+只是改名的 ZIP / RAR**，不另设 VFS，直接复用对应实现（seek 分级、固态会话、
+密码探测等行为与原名完全一致）。所有需要"是否压缩包"判定的入口（`open_archive`
+分派、`archives_in` 连续看包、启动参数、打开对话框过滤器、VarTidy / encode CLI
+的输入分类）一律走 `archive_kind`，不再各自硬编码扩展名表——新增别名只改一处。
+"连续看包"候选 = 除 ISO 外的全部 kind（`ArchiveKind::is_comic_archive`）。
+注：unrar crate 的 `Archive::is_archive()` 只按 `.rar/.partN.rar/.rNN` 文件名正则
+判定、不读内容，会误拒 `.cbr`，故 RarVFS::open 不用它把关，真伪交给
+`open_for_listing` 读真实数据判定。
 
 ### 4.1 zip 老包文件名编码（GBK 等）
 
@@ -155,7 +166,8 @@ is_image_ext(name)`，与列表过滤 `rebuild_view` 同源）：标准扩展名
   short_ad 天然多 extent。`IsoFile` 做逻辑位置 → 物理偏移映射（段内起点 =
   前序 extent 长度累计），稀疏/空洞段按 gap→EOF 兜底
 - **不参与"同目录下一个压缩包"**：`archives_in`（N 键连续看包）不收 ISO——
-  镜像语义是"媒体集合"而非"包"；VarTidy 的包过滤独立维持 zip/7z/rar 不变
+  镜像语义是"媒体集合"而非"包"；VarTidy 的包过滤与之同一判定
+  （`archive_kind(..).is_comic_archive()`，即 zip/7z/rar 及 cbz/cbr）
 - 测试：程序化构造最小合法镜像全链路验证——ISO9660（PVD/SVD/终止符 + 目录
   扇区 + 跨扇区文件数据）与 UDF 2.50（VDS/元数据分区/FSD/FE+261/266 双分支/
   双 extent 跨界 seek/UTF-16BE 名字）各一组（UDF fixture 参数化跑两个

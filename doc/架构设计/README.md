@@ -20,7 +20,7 @@
 | 1 | [需求概述](01_需求概述.md) | 功能需求一览表 |
 | 2 | [关键技术决策](02_关键技术决策.md) | Rust + 内嵌 libmpv（stream_cb）+ 按格式分级的解压策略（FastSeek / SingleFile / Solid 三路由图） |
 | 3 | [整体架构](03_整体架构.md) | 控制平面 / 数据平面双视角图（mermaid）、三个 VFS 消费者、线程模型（按层分组全量清单）、模块清单 |
-| 4 | [核心抽象：VFS 层](04_VFS层.md) | ArchiveVFS / VirtualFile trait、六种实现总览（4.0）、zip 老包编码（4.1）、DirVFS 目录集合（4.2）、ISO9660+Joliet 与纯 UDF 2.50 蓝光镜像（4.3）、7z/RAR 慢路径接入（4.4）、SingleFileVFS 单文件桥梁（4.5） |
+| 4 | [核心抽象：VFS 层](04_VFS层.md) | ArchiveVFS / VirtualFile trait、扩展名→实现路由（`archive_kind` 单一真源；CBZ/CBR 漫画书别名复用 zip/RAR）、六种实现总览（4.0）、zip 老包编码（4.1）、DirVFS 目录集合（4.2）、ISO9660+Joliet 与纯 UDF 2.50 蓝光镜像（4.3）、7z/RAR 慢路径接入（4.4）、SingleFileVFS 单文件桥梁（4.5） |
 | 5 | [Seek 详细设计](05_Seek设计.md) | 各格式 seek 成本分级与三层缓解措施、逐帧步进与长按连发（5.5） |
 | 6 | [图片预览模块](06_图片预览模块.md) | 纹理直显数据流、功能交互、动图/RAW 支持、像素探针（Alt+左键取点）、EXIF 方向与评级（6.7） |
 | 7 | [配置文件设计](07_配置文件设计.md) | config.toml 全节键位总览（含 `[io]`）、配置菜单与热重载分档 |

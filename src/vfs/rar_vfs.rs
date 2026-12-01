@@ -25,11 +25,11 @@ fn is_password_err(e: &unrar::error::UnrarError) -> bool {
 
 impl RarVFS {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, VfsError> {
-        // 分卷：打开第一个卷
+        // 分卷：打开第一个卷（unrar first_part 纯文件名推断，不做 FS 操作；
+        // 非分卷名原样返回）。不再按 unrar 的 is_archive() 扩展名正则把关——
+        // 它只认 .rar/.partN.rar/.rNN，会把漫画书别名 .cbr 误判为"非 RAR"；
+        // 是否真为 RAR 交给下面 open_for_listing 读真实数据判定
         let first = Archive::new(path).first_part();
-        if !Archive::new(&first).is_archive() {
-            return Err(VfsError::Archive("不是有效的 RAR 文件".into()));
-        }
         let mut candidates = password.map(super::password_candidates).unwrap_or_default();
 
         // 校验能否打开（加密头在无/错密码时在此暴露）。

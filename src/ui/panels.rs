@@ -70,7 +70,7 @@ impl App {
                     open_file = true;
                     ui.close();
                 }
-                b.on_hover_text("压缩包 / ISO 镜像 / 视频或图片文件（媒体文件 → 打开其所在目录集合并跳转播放）");
+                b.on_hover_text("压缩包（zip/7z/rar，漫画书 cbz/cbr 同支持）/ ISO 镜像 / 视频或图片文件（媒体文件 → 打开其所在目录集合并跳转播放）");
                 if ui.button("打开目录…").clicked() {
                     open_dir = true;
                     ui.close();

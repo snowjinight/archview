@@ -505,24 +505,67 @@ pub trait ArchiveVFS: Send + Sync {
     }
 }
 
-/// 按扩展名打开压缩包（7z/RAR 走固态慢路径，ZIP 走流式快路径）。
-/// 加密头（7z/RAR 加密文件名）在打开阶段就会返回 Password，由 UI 弹密码框后带密码重开；
-/// 只加密内容（文件名明文）的包 open 成功，播放加密条目时再返回 Password。
-pub fn open_archive(path: &Path, password: Option<&str>) -> Result<Box<dyn ArchiveVFS>, VfsError> {
+/// 压缩包扩展名 → 打开路由。CBZ/CBR 是漫画书封装（Comic Book Zip / RAR），
+/// 内容即普通 zip/RAR，直接复用对应 VFS，不另设实现
+/// （doc/架构设计/04_VFS层.md §4.0）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    Sevenz,
+    Rar,
+    Iso,
+}
+
+/// 按扩展名判定压缩包种类（大小写不敏感；非压缩包扩展名返回 None）
+pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "zip" => zip_vfs::ZipVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>),
-        "7z" => {
+        "zip" | "cbz" => Some(ArchiveKind::Zip),
+        "7z" => Some(ArchiveKind::Sevenz),
+        "rar" | "cbr" => Some(ArchiveKind::Rar),
+        "iso" => Some(ArchiveKind::Iso),
+        _ => None,
+    }
+}
+
+impl ArchiveKind {
+    /// 是否为「连续看包」候选（目录内相邻包切换语义只针对压缩包，ISO 镜像除外）
+    pub fn is_comic_archive(self) -> bool {
+        !matches!(self, ArchiveKind::Iso)
+    }
+}
+
+/// 按扩展名打开压缩包（7z/RAR 走固态慢路径，ZIP 走流式快路径；
+/// CBZ/CBR 漫画书封装分别复用 zip/RAR 实现）。
+/// 加密头（7z/RAR 加密文件名）在打开阶段就会返回 Password，由 UI 弹密码框后带密码重开；
+/// 只加密内容（文件名明文）的包 open 成功，播放加密条目时再返回 Password。
+pub fn open_archive(path: &Path, password: Option<&str>) -> Result<Box<dyn ArchiveVFS>, VfsError> {
+    match archive_kind(path) {
+        Some(ArchiveKind::Zip) => {
+            zip_vfs::ZipVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>)
+        }
+        Some(ArchiveKind::Sevenz) => {
             sevenz_vfs::SevenzVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>)
         }
-        "rar" => rar_vfs::RarVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>),
+        Some(ArchiveKind::Rar) => {
+            rar_vfs::RarVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>)
+        }
         // ISO9660+Joliet 只读镜像：FastSeek 快路径（无加密概念，密码恒忽略）
-        "iso" => iso_vfs::IsoVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>),
-        _ => Err(VfsError::Unsupported(format!("暂不支持的格式: .{ext}"))),
+        Some(ArchiveKind::Iso) => {
+            iso_vfs::IsoVFS::open(path, password).map(|v| Box::new(v) as Box<dyn ArchiveVFS>)
+        }
+        None => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            Err(VfsError::Unsupported(format!("暂不支持的格式: .{ext}")))
+        }
     }
 }
 
@@ -606,8 +649,8 @@ pub(crate) fn split_rar_family(name: &str) -> Option<String> {
     Some(prefix.to_string())
 }
 
-/// 目录内所有压缩包（zip/7z/rar，与 open_archive 支持集一致，ISO 镜像除外——
-/// 目录内连续看包语义只针对压缩包），按文件名升序。
+/// 目录内所有压缩包（zip/7z/rar 及漫画书别名 cbz/cbr，与 open_archive 支持集一致，
+/// ISO 镜像除外——目录内连续看包语义只针对压缩包），按文件名升序。
 /// 分卷 RAR（`X.partN.rar`）每族只保留排序最前的一卷（通常为 part1）作为可打开条目，
 /// 避免列表里出现同一包的多卷。目录不可读返回空。
 pub fn archives_in(dir: &Path) -> Vec<PathBuf> {
@@ -618,12 +661,7 @@ pub fn archives_in(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .filter_map(|e| {
             let path = e.path();
-            let ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(|x| x.to_ascii_lowercase())
-                .unwrap_or_default();
-            if !matches!(ext.as_str(), "zip" | "7z" | "rar") {
+            if !archive_kind(&path).is_some_and(ArchiveKind::is_comic_archive) {
                 return None;
             }
             let name = path.file_name()?.to_string_lossy().to_lowercase();
@@ -807,6 +845,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 漫画书别名路由：.cbz 走 zip 快路径、.cbr 走 RAR 路径——与同内容的
+    /// .zip / .rar 分别打开后 access_mode / 条目 / 读出字节完全一致
+    ///（CBZ/CBR 只是改名的 zip/RAR，直接复用实现，不另设 VFS）。
+    /// RAR 夹具由 cargo run --bin smoke_setup 预生成于 smoke/rar/，缺失即 panic
+    #[test]
+    fn cbz_cbr_route_to_zip_rar() {
+        use std::io::{Read, Write};
+
+        let dir = std::env::temp_dir().join(format!("cbx_route_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ---- cbz：同内容 zip 改名 ----
+        let payload = b"comic book page";
+        let zip = dir.join("plain.zip");
+        {
+            let mut w = zip::write::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+            w.start_file(
+                "p001.jpg",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            w.write_all(payload).unwrap();
+            w.finish().unwrap();
+        }
+        let cbz = dir.join("book.cbz");
+        std::fs::copy(&zip, &cbz).unwrap();
+
+        let open_read = |p: &Path| {
+            let vfs = open_archive(p, None).unwrap();
+            let list = vfs.list();
+            let mut buf = Vec::new();
+            vfs.open_entry(&list[0]).unwrap().read_to_end(&mut buf).unwrap();
+            (vfs.access_mode(), list[0].name.clone(), buf)
+        };
+        assert_eq!(open_read(&cbz), open_read(&zip), ".cbz 应与同内容 .zip 行为一致");
+        assert_eq!(open_read(&cbz).0, AccessMode::FastSeek);
+
+        // ---- cbr：同内容 rar 改名（RAR 无流式 open_entry，走 extract_entry 读出）----
+        let rar = crate::smoke::require("rar/test.rar");
+        let cbr = dir.join("book.cbr");
+        std::fs::copy(&rar, &cbr).unwrap();
+        let extract_read = |p: &Path, tag: &str| {
+            let vfs = open_archive(p, None).unwrap();
+            let list = vfs.list();
+            let dest = dir.join(format!("out_{tag}.bin"));
+            vfs.extract_entry(
+                &list[0],
+                &dest,
+                &std::sync::atomic::AtomicBool::new(false),
+                &|_, _, _| {},
+            )
+            .unwrap();
+            let buf = std::fs::read(&dest).unwrap();
+            (vfs.access_mode(), list[0].name.clone(), buf)
+        };
+        let a = extract_read(&cbr, "cbr");
+        let b = extract_read(&rar, "rar");
+        assert_eq!(a, b, ".cbr 应与同内容 .rar 行为一致");
+        assert_eq!(a.1, "a.bin");
+
+        // ---- 扩展名判定：大小写不敏感，非压缩包返回 None ----
+        assert_eq!(archive_kind(Path::new("x.CBZ")), Some(ArchiveKind::Zip));
+        assert_eq!(archive_kind(Path::new("x.CbR")), Some(ArchiveKind::Rar));
+        assert_eq!(archive_kind(Path::new("x.txt")), None);
+        assert!(matches!(
+            open_archive(Path::new("x.txt"), None),
+            Err(VfsError::Unsupported(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// next_archive_in_dir / archives_in_dir：同目录按文件名排序取下一个，
     /// 末包循环回第一个；非压缩包/子目录不参与；同族分卷在列表中合并为首卷。
     #[test]
@@ -859,6 +971,22 @@ mod tests {
         std::fs::write(dir.join("B2.ZIP"), [0u8; 8]).unwrap();
         assert_eq!(n("a.zip"), Some(dir.join("b.7z")));
         assert_eq!(n("b2.zip"), Some(dir.join("c.rar")));
+
+        // 漫画书别名：cbz/cbr 与 zip/rar 同等参与「连续看包」列表与定位
+        std::fs::write(dir.join("d.cbz"), [0u8; 8]).unwrap();
+        std::fs::write(dir.join("e.CBR"), [0u8; 8]).unwrap();
+        let list = archives_in_dir(&dir.join("a.zip"));
+        let names: Vec<String> = list
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["a.zip", "b.7z", "B2.ZIP", "c.rar", "d.cbz", "e.CBR", "x.part1.rar", "y.rar"]
+        );
+        assert_eq!(n("c.rar"), Some(dir.join("d.cbz")));
+        assert_eq!(n("d.cbz"), Some(dir.join("e.CBR")));
+        assert_eq!(n("e.CBR"), Some(dir.join("x.part1.rar")));
 
         let _ = std::fs::remove_dir_all(&dir);
 

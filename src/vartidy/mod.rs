@@ -99,13 +99,9 @@ pub struct TidyRun {
 // 输入展开
 // ============================================================
 
+/// 压缩包判定（zip/7z/rar 及漫画书别名 cbz/cbr；ISO 镜像不属于 var 资源包）
 fn is_archive(p: &Path) -> bool {
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(ext.as_str(), "zip" | "7z" | "rar")
+    crate::vfs::archive_kind(p).is_some_and(crate::vfs::ArchiveKind::is_comic_archive)
 }
 
 /// 输入展开：文件 → 单个包；目录 → 递归收集压缩包（分卷 RAR 同族只保留首卷，

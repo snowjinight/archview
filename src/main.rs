@@ -201,12 +201,7 @@ fn main() -> eframe::Result<()> {
 /// 混合多选（目录+压缩包同时"发送到"）按参数顺序取第一个有效项，其余忽略。
 /// 非路径/非压缩包/非媒体文件参数忽略——保持无参数启动行为完全不变
 fn initial_archive(args: &[String], cfg: &config::Config) -> Option<std::path::PathBuf> {
-    let is_archive = |p: &std::path::Path| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .is_some_and(|e| matches!(e.as_str(), "zip" | "7z" | "rar" | "iso"))
-    };
+    let is_archive = |p: &std::path::Path| vfs::archive_kind(p).is_some();
     for a in args {
         let p = std::path::Path::new(a);
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
