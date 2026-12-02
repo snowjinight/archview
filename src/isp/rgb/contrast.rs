@@ -2,9 +2,10 @@
 //! `[isp]` 配置（per-file 会话状态），经 [`Frame::contrast_lut`] 注入：
 //! None = 不调（run 期 skip）。
 //!
-//! build 期**恒登记**（调用方需要时）——本期 imgview 仍在 poll 上传期对
-//! ColorImage 应用 LUT（§23.8 "不与 ISP 参数混在一起"），`build_pipe` 默认不
-//! 含本站；阶段 2 raw 软解进 ImageService 时按需登记
+//! build 期**常驻登记**（决议 #35，2026-12-02：`bypass()` 恒 false，无 LUT
+//! 时 run 期 skip）——imgview 标准图片路径仍在 poll 上传期对 ColorImage 应用
+//! LUT（§23.8 "不与 ISP 参数混在一起"，不设 `contrast_lut`，本站恒 skip）；
+//! raw 软解路径经 `Frame::contrast_lut` 注入、由本站执行末端重放（23.5.4）
 
 use crate::isp::{Frame, IspConfig, PixelData, PixelFormat, Stage, Tier};
 
@@ -59,7 +60,7 @@ impl Stage for Contrast {
         PixelFormat::Rgb8
     }
     fn bypass(&self, _cfg: &IspConfig, _tier: Tier) -> bool {
-        true
+        false
     }
     fn skip(&self, frame: &Frame) -> bool {
         frame.contrast_lut.is_none()

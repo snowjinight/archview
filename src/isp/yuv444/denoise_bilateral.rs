@@ -23,8 +23,9 @@ impl Stage for Bilateral {
     fn output(&self) -> PixelFormat {
         PixelFormat::Yuv444
     }
-    fn bypass(&self, cfg: &IspConfig, _tier: Tier) -> bool {
-        cfg.denoise.bypass || cfg.denoise.algo() != DenoiseAlgo::Bilateral
+    fn bypass(&self, cfg: &IspConfig, tier: Tier) -> bool {
+        // 基础档不登记（13 章「仅高清档」决议：翻页保留原图风味）
+        tier == Tier::Base || cfg.denoise.bypass || cfg.denoise.algo() != DenoiseAlgo::Bilateral
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
         let mut yuv = match frame.take_px() {

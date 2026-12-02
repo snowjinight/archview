@@ -144,8 +144,10 @@ impl Stage for Sharpen {
     fn output(&self) -> PixelFormat {
         PixelFormat::Yuv444
     }
-    fn bypass(&self, cfg: &IspConfig, _tier: Tier) -> bool {
-        cfg.sharpen.bypass
+    fn bypass(&self, cfg: &IspConfig, tier: Tier) -> bool {
+        // 基础档不登记（13 章「仅高清档」决议：翻页保留原图风味，
+        // 只有高清档深放大才跑锐化增强细节）
+        tier == Tier::Base || cfg.sharpen.bypass
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
         let sc = &cfg.sharpen;

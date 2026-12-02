@@ -154,6 +154,9 @@ struct RawFrameTex {
     tex: egui::TextureHandle,
     /// 直方图（worker 在 pipe 出口像素上统计，与纹理同源同帧）
     hist: Histogram,
+    /// pipe 出口 Rgb8 checkpoint（决议 #35 上下车模型）：上游哈希不变时
+    /// 跨 contrast 复用，W/S 仅末端重放（replay_contrast），不重跑读源+pipe
+    checkpoint: Arc<crate::rawdec::RawCheckpoint>,
 }
 
 /// raw 序列状态（ImageService 内部二级表 `raw_seqs` 的值，§23.8）：
@@ -327,6 +330,9 @@ enum ImgMsg {
         gen: u64,
         img: egui::ColorImage,
         hist: Histogram,
+        /// pipe 出口 checkpoint（决议 #35）：随产物落帧表，contrast 变更时
+        /// 末端重放免读源+pipe
+        checkpoint: Arc<crate::rawdec::RawCheckpoint>,
     },
     /// raw 帧读段/解码段失败（读段失败由 on_done 直接投；worker 失败/
     /// panic 同款）。UI 据此对当前显示帧回退 mpv
@@ -786,6 +792,66 @@ impl ImageService {
                 return;
             }
         }
+        // checkpoint 再上车（决议 #35 上下车模型）：帧表已有同帧同上游哈希
+        // 产物（仅 contrast 陈旧）→ 免读段+pipe，直接末端重放 worker（LUT +
+        // 直方图，O(像素)），pending 照常登记且 decode_at 即时置位
+        if let Some(t) = s.frames.get(&fi) {
+            if t.isp_hash == hash && t.contrast != contrast {
+                let cp = t.checkpoint.clone();
+                // 覆盖重发：旧占位摘队（replay 无调度任务，cancel 空摘无害）
+                if let Some(old) = self.raw_pending.remove(&(key, fi)) {
+                    self.sched.cancel_token(old.class, old.token);
+                }
+                self.raw_gen += 1;
+                let gen = self.raw_gen;
+                let token = self.next_token;
+                self.next_token += 1;
+                let now = Instant::now();
+                self.raw_pending.insert(
+                    (key, fi),
+                    RawPending {
+                        at: now,
+                        decode_at: Some(now),
+                        gen,
+                        token,
+                        class,
+                        isp: self.isp.clone(),
+                        isp_hash: hash,
+                        contrast,
+                    },
+                );
+                // 内联 replay spawn（s 借用未结，&mut self 方法会冲突；
+                // 失败直投 RawFailed，poll 落 errs 口径与全量链一致）
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                let r = std::thread::Builder::new()
+                    .name("rawcvt".into())
+                    .spawn(move || {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || crate::rawdec::replay_contrast(&cp, contrast),
+                        ))
+                        .map_err(|_| "raw 重放线程 panic".to_string())
+                        .and_then(|r| r);
+                        let _ = tx.send(match res {
+                            Ok((img, hist)) => {
+                                ImgMsg::RawReady { key, frame: fi, gen, img, hist, checkpoint: cp }
+                            }
+                            Err(error) => ImgMsg::RawFailed { key, frame: fi, gen, error },
+                        });
+                        ctx.request_repaint();
+                    });
+                if r.is_err() {
+                    tracing::error!("raw 重放线程创建失败: {key:?} f{fi}");
+                    let _ = self.tx.send(ImgMsg::RawFailed {
+                        key,
+                        frame: fi,
+                        gen,
+                        error: "raw 重放线程创建失败".into(),
+                    });
+                }
+                return;
+            }
+        }
         // 读段参数快照：排列缓存命中则 pixfmt 落定（worker 免重探测）
         let mut info = s.info.clone();
         if let Some(r) = &s.resolved {
@@ -893,7 +959,8 @@ impl ImageService {
     }
 
     /// raw 帧纯 CPU 解码 worker（RawBuffer 投回后 spawn，设计 §19 D3）：
-    /// rawdec::convert_frame（isp pipe Tier::Raw + contrast LUT）+ 直方图
+    /// 上游全量段 decode_checkpoint（isp pipe Tier::Raw，出口 checkpoint）+
+    /// 末端重放 replay_contrast（LUT + 直方图）；checkpoint 随产物回传落帧表
     fn spawn_raw_worker(
         &mut self,
         key: ImgKey,
@@ -910,12 +977,17 @@ impl ImageService {
             .name("rawcvt".into())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::rawdec::convert_frame(&info, &data, contrast, &isp)
+                    crate::rawdec::decode_checkpoint(&info, &data, &isp).and_then(|cp| {
+                        crate::rawdec::replay_contrast(&cp, contrast)
+                            .map(move |(img, hist)| (img, hist, Arc::new(cp)))
+                    })
                 }))
                 .map_err(|_| "raw 帧解码线程 panic".to_string())
                 .and_then(|r| r);
                 let _ = tx.send(match res {
-                    Ok((img, _, hist)) => ImgMsg::RawReady { key, frame, gen, img, hist },
+                    Ok((img, hist, cp)) => {
+                        ImgMsg::RawReady { key, frame, gen, img, hist, checkpoint: cp }
+                    }
                     Err(error) => ImgMsg::RawFailed { key, frame, gen, error },
                 });
                 ctx.request_repaint();
@@ -927,6 +999,46 @@ impl ImageService {
                 frame,
                 gen,
                 error: "raw 解码线程创建失败".into(),
+            });
+        }
+    }
+
+    /// checkpoint 末端重放 worker（决议 #35 再上车）：同帧同上游哈希仅
+    /// contrast 变更时免读源+pipe，checkpoint → LUT → 直方图 O(像素) 单遍。
+    /// 回执复用 RawReady 同一落表口（checkpoint Arc 原样回传，跨 contrast 共享）
+    fn spawn_replay_worker(
+        &mut self,
+        key: ImgKey,
+        frame: usize,
+        gen: u64,
+        cp: Arc<crate::rawdec::RawCheckpoint>,
+        contrast: i32,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let r = std::thread::Builder::new()
+            .name("rawcvt".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::rawdec::replay_contrast(&cp, contrast)
+                }))
+                .map_err(|_| "raw 重放线程 panic".to_string())
+                .and_then(|r| r);
+                let _ = tx.send(match res {
+                    Ok((img, hist)) => {
+                        ImgMsg::RawReady { key, frame, gen, img, hist, checkpoint: cp }
+                    }
+                    Err(error) => ImgMsg::RawFailed { key, frame, gen, error },
+                });
+                ctx.request_repaint();
+            });
+        if r.is_err() {
+            tracing::error!("raw 重放线程创建失败: {key:?} f{frame}");
+            let _ = self.tx.send(ImgMsg::RawFailed {
+                key,
+                frame,
+                gen,
+                error: "raw 重放线程创建失败".into(),
             });
         }
     }
@@ -1579,7 +1691,7 @@ impl ImageService {
                     let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
                     self.spawn_raw_worker(key, frame, gen, data, info, contrast, p.isp);
                 }
-                ImgMsg::RawReady { key, frame, gen, img, hist } => {
+                ImgMsg::RawReady { key, frame, gen, img, hist, checkpoint } => {
                     let gen_ok = self
                         .raw_pending
                         .get(&(key, frame))
@@ -1603,7 +1715,7 @@ impl ImageService {
                     if let Some(s) = self.raw_seqs.get_mut(&key) {
                         s.frames.insert(
                             frame,
-                            RawFrameTex { contrast, isp_hash: hash, tex, hist },
+                            RawFrameTex { contrast, isp_hash: hash, tex, hist, checkpoint },
                         );
                     }
                     self.raw_lru_push(key, frame);
@@ -2757,18 +2869,20 @@ mod tests {
             .filter(|(a, b)| a.0[0] != b.r() || a.0[1] != b.g() || a.0[2] != b.b())
             .count();
         assert!(diff > 64 * 64 / 10, "锐化关时降噪仍应生效: diff={diff}");
-        // 全关档（Raw tier）：pipe 为空 → Err（调用方零开销直通原路径）
-        assert!(
-            run_isp(
-                &image::DynamicImage::ImageRgba8(before),
-                &IspConfig::OFF,
-                Tier::Raw,
-                None
-            )
-            .unwrap_err()
-            .contains("pipe 为空"),
-            "全关应零开销直通"
-        );
+        // 全关档（Raw tier）：contrast 常驻登记（决议 #35）但无 LUT，run 期
+        // skip——像素恒等直通（零开销由 skip 保证，不再依赖空 pipe 路由）
+        let off = run_isp(
+            &image::DynamicImage::ImageRgba8(before.clone()),
+            &IspConfig::OFF,
+            Tier::Raw,
+            None,
+        )
+        .unwrap();
+        let same = before
+            .pixels()
+            .zip(off.pixels.iter())
+            .all(|(a, b)| a.0[0] == b.r() && a.0[1] == b.g() && a.0[2] == b.b());
+        assert!(same, "全关应恒等直通");
     }
 
     /// 内存中生成 PNG 字节
@@ -3911,6 +4025,45 @@ mod tests {
         let seq = svc.raw_seq(key).unwrap();
         svc.request(key, ImageSource::Raw(seq), 4096, "t.nv12", IoClass::Decode);
         assert!(svc.raw_pending.is_empty(), "同参数幂等");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 冒烟（决议 #35 上下车模型）：raw 单图链路 checkpoint 跨 contrast 复用——
+    /// decode f0 → refresh_contrast 触发末端重放（不再发读段 IoJob）→ 新产物
+    /// checkpoint 与旧产物 Arc 同源（ptr_eq，上游段未重跑）；回退 contrast
+    /// 依旧命中。哈希变更则 checkpoint 失效，整链重解产生新 checkpoint
+    #[test]
+    fn rawseq_checkpoint_跨contrast末端重放() {
+        let (mut svc, dir) = raw_svc();
+        let key = (7, 2);
+        let (inner, info, _) = raw_nv12_file(&dir, 1);
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner, info })), 4096, "t.nv12", IoClass::Decode);
+        spin_until(&mut svc, |s| s.has(key));
+        // 旧产物 checkpoint 留一份 Arc 引用（ptr_eq 比对用）
+        let cp0 = svc.raw_seqs[&key].frames[&0].checkpoint.clone();
+        // ① contrast 变更 → checkpoint 命中，末端重放（占位 decode_at 已置位，
+        //    无读段；产物落表后 checkpoint 与旧产物同源）
+        svc.contrast_map.borrow_mut().insert(key, 2);
+        assert!(svc.refresh_contrast(key, 4096));
+        assert!(svc.raw_pending.contains_key(&(key, 0)), "重放占位登记");
+        spin_until(&mut svc, |s| {
+            s.raw_seqs[&key].frames[&0].contrast == 2
+        });
+        assert!(
+            Arc::ptr_eq(&cp0, &svc.raw_seqs[&key].frames[&0].checkpoint),
+            "重放复用同一 checkpoint（上游段未重跑）"
+        );
+        // ② 哈希变更 → checkpoint 失效，整链重解产生新 checkpoint
+        let h0 = svc.raw_seqs[&key].frames[&0].isp_hash;
+        let mut cfg = IspConfig::OFF;
+        cfg.sharpen.bypass = false;
+        svc.set_isp(cfg);
+        let seq = svc.raw_seq(key).unwrap();
+        svc.request(key, ImageSource::Raw(seq), 4096, "t.nv12", IoClass::Decode);
+        assert!(svc.raw_pending.contains_key(&(key, 0)), "哈希变更整链重发");
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames[&0].isp_hash != h0);
+        let cp_new = svc.raw_seqs[&key].frames[&0].checkpoint.clone();
+        assert!(!Arc::ptr_eq(&cp0, &cp_new), "哈希变更应产生新 checkpoint");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

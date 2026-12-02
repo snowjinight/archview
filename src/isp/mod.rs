@@ -17,13 +17,14 @@
 //! - **固定拓扑**（§23.3.3）：
 //!   ```text
 //!   Rgb8 ─→ [csc rgb→yuv444] ─→ [denoise] ─→ [sharpen] ─→ [csc yuv444→rgb8]
-//!        ─→ [ccm] ─→ [gamma] ─→ [resize] ─→ [antiring] ─→ Rgb8
+//!        ─→ [ccm] ─→ [gamma] ─→ [resize] ─→ [antiring] ─→ [contrast] ─→ Rgb8
 //!   Bayer16 ─→ [blc] ─→ [awb] ─→ [wbc] ─→ [demosaic] ─→ （接入上行 Rgb8 链）
 //!   ```
 //! - **两次放大编排**（UI 层职责，算法层提供 [`Tier`]）：imgview 基础档
-//!   `Tier::Base` 跑 csc→denoise→sharpen→csc→resize(×ppp)；full 档
-//!   `Tier::Full` 从原图重跑完整链 resize(×ppp×3)→antiring。raw 软解
-//!   `Tier::Raw` 不放大（resize 站不登记）；
+//!   `Tier::Base` 仅 resize(×ppp)——增强链不登记，保留原图风味（13 章
+//!   「仅高清档」决议）；full 档 `Tier::Full` 从原图重跑完整链
+//!   denoise→sharpen→resize(×ppp×3)→antiring。raw 软解 `Tier::Raw` 不放大
+//!   （resize 站不登记）；
 //! - **每站独立 bypass**：`bypass(cfg)` build 期判定登记与否；`skip(frame)`
 //!   run 期判定前级数据是否就位（数据依赖，非开关联动）。
 //!
@@ -650,26 +651,19 @@ mod tests {
                 "yuv444::sharpen",
                 "csc::yuv444→rgb8",
                 "rgb::resize",
-                "rgb::antiring"
+                "rgb::antiring",
+                "rgb::contrast"
             ]
         );
-        // 基础档：resize 登记（×ppp 由 frame.resize 注入）、antiring 不登记
+        // 基础档：增强链不登记（13 章「仅高清档」决议，翻页保留原图风味），
+        // resize 登记（×ppp 由 frame.resize 注入）
         let base = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &on(), Tier::Base).unwrap();
-        assert_eq!(
-            base.names(),
-            [
-                "csc::rgb8→yuv444",
-                "yuv444::denoise[guided]",
-                "yuv444::sharpen",
-                "csc::yuv444→rgb8",
-                "rgb::resize"
-            ]
-        );
+        assert_eq!(base.names(), ["rgb::resize", "rgb::contrast"]);
         // raw 档：不放大、无 antiring
         let raw = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap();
         assert_eq!(
             raw.names(),
-            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         // bilateral 分支
         let mut c = on();
@@ -680,19 +674,22 @@ mod tests {
                 .names()
                 .contains(&"yuv444::denoise[bilateral]")
         );
-        // 全关：Raw 档空 pipe（路由判据）；Base/Full 仍登记 resize（尺寸
-        // 编排不受开关控制）
-        assert!(build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().is_empty());
+        // 全关：Raw 档仅剩常驻 contrast（路由判据已改 [isp] raw_pipe 总闸，
+        // 决议 #27/#35）；Base/Full 仍登记 resize（尺寸编排不受开关控制）
+        assert_eq!(
+            build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
+            ["rgb::contrast"]
+        );
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Base).unwrap().names(),
-            ["rgb::resize"]
+            ["rgb::resize", "rgb::contrast"]
         );
         // 只开锐化关降噪：跳过 denoise
         let mut c = on();
         c.denoise.bypass = true;
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Full).unwrap().names(),
-            ["csc::rgb8→yuv444", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
+            ["csc::rgb8→yuv444", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring", "rgb::contrast"]
         );
         // 曲线关闭：antiring 无掩码 → 不登记
         let mut c = on();
@@ -709,7 +706,7 @@ mod tests {
         c.ccm.matrix[0] = [1.1, 0.0, 0.0];
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Raw).unwrap().names(),
-            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::ccm"]
+            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::ccm", "rgb::contrast"]
         );
         // gamma 显式 γ≠1：登记在 ccm 后 resize 前；γ=1 默认进 bypassed
         let mut c = on();
@@ -717,7 +714,7 @@ mod tests {
         let p = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Full).unwrap();
         assert_eq!(
             p.names(),
-            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::gamma", "rgb::resize", "rgb::antiring"]
+            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::gamma", "rgb::resize", "rgb::antiring", "rgb::contrast"]
         );
         assert!(!p.bypassed().contains(&"rgb::gamma"));
         let p = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap();
@@ -733,15 +730,15 @@ mod tests {
         let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap();
         assert_eq!(
             p.names(),
-            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::contrast"]
         );
-        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring"]);
         // AWB 开（bypass=false）：awb 登记、WBC 消费边车
         let mut awb_on = on();
         awb_on.awb.bypass = false;
         assert_eq!(
             build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &awb_on, Tier::Raw).unwrap().names(),
-            ["bayer::black_level", "bayer::awb", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            ["bayer::black_level", "bayer::awb", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         // WBC 显式 bypass 但 AWB 开：WBC 强制登记（边车要有消费者）
         let mut wbc_off = awb_on.clone();
@@ -757,24 +754,24 @@ mod tests {
         // Yuv420 / Yuv400：上采样后已在 Yuv444 域，直接进 denoise（省一次正 CSC）
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
-            ["csc::up420→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            ["csc::up420→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         assert_eq!(
             build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
-            ["csc::up400→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            ["csc::up400→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         // 全关：结构站恒登记（能显示的前提），增强站全无——bypass 站名进
         // bypassed（denoise/sharpen 在 Rgb8 汇合点因无 Y 域算法根本不在路径上）
         let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
-        assert_eq!(p.names(), ["bayer::black_level", "bayer::wbc", "bayer::demosaic"]);
-        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
+        assert_eq!(p.names(), ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "rgb::contrast"]);
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring"]);
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
-            ["csc::up420→444", "csc::yuv444→rgb8"]
+            ["csc::up420→444", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         assert_eq!(
             build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
-            ["csc::up400→444", "csc::yuv444→rgb8"]
+            ["csc::up400→444", "csc::yuv444→rgb8", "rgb::contrast"]
         );
         // Yuv444 出口：Bayer 经 demosaic + 正 CSC 至 sharpen 止；Yuv420 经 up 止
         assert_eq!(
@@ -788,7 +785,7 @@ mod tests {
         // Full 档：Bayer 入口完整链含 resize + antiring
         assert_eq!(
             build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Full).unwrap().names(),
-            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
+            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring", "rgb::contrast"]
         );
     }
 

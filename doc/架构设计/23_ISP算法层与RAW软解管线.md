@@ -1,7 +1,7 @@
 # 23. ISP 算法层与 RAW/YUV 软解管线
 
 > 状态：**设计定稿（2026-12-01 讨论定案，决议 #1~#28；2026-12-02 追加
-> #29~#34）；阶段 0 / 1 / 2 已实施，阶段 3 的 ① demosaic 配置 ④ BLC/AWB/WBC
+> #29~#35）；阶段 0 / 1 / 2 已实施，阶段 3 的 ① demosaic 配置 ④ BLC/AWB/WBC
 > ⑤ pipe 日志 ⑥ config 归属修正（Bayer 域四站归 `[isp.*]`）已实施、② 外部
 > CFA 算法接入被梯度内核取代、③ encode 接入按需未做**（实施状态见 23.11）。
 > 2026-12-02 追加落地：`[isp.blc] auto_blc`（#33）、`rgb::gamma` 站（#34）。本节
@@ -252,7 +252,8 @@ bypass 站。三个消费者的路径：
 | 消费者 | entry | exit | 经过站 |
 |---|---|---|---|
 | raw dump 软解 | `Bayer16` / `Yuv420` / `Yuv400` / `Rgb8`（按 dump 格式） | `Rgb8` | 全路径 |
-| imgview 图片放大 | `Rgb8`（image crate 解码后） | `Rgb8` | csc → denoise → sharpen → csc → resize → antiring |
+| imgview 图片基础档 | `Rgb8`（image crate 解码后） | `Rgb8` | resize（增强链不登记，保留原图风味，13 章「仅高清档」决议） |
+| imgview 图片高清档 | `Rgb8`（image crate 解码后） | `Rgb8` | csc → denoise → sharpen → csc → resize → antiring |
 | 直方图 | 任意 | `Yuv444`（取 Y 算亮度直方图；R/G/B 直方图从 Rgb8 出） | 至 csc 止 |
 | encode 引擎（未来） | `Bayer16` | `Rgb8` → 编码器 | 全路径，不做 resize/antiring |
 
@@ -406,6 +407,44 @@ sum 与逐点累加参考实现逐像素相等；端到端与"参考 cal_delta +
 决策：**直方图继续从出口 Rgb8 算**（现有 `Histogram::compute` 不动），不从
 Yuv444 出——省一条 pipe 路径，亮度 bin 与 R/G/B bin 来源一致。对比视图
 "直方图与显示帧同源"不变量保持。
+
+### 23.5.4 pipe 上下车模型（checkpoint / resume）（2026-12-02，决议 #35）
+
+用户提出的核心模型：**ISP 算法 pipe 是条加工流水线——数据可以从任意位置上车，
+也可以在任意位置下车送 UI 显示；末端参数变更时，只需从上次下车的位置重新上车
+处理再送上去，不必从头把整条流水线重跑一遍。**
+
+| 概念 | 定义 | 实例 |
+|---|---|---|
+| 上车点（entry） | 数据进入 pipe 的位置，由**入口像素格式**决定，不由参数决定 | Bayer16 从 blc 上车；Yuv420 从 up420 上车；Rgb8 直通位上车（23.5.2 图） |
+| 下车点（exit） | 任意站之后都可截取中间产物送显示，同时缓存为 **checkpoint** | 标准图片 Base 档下车；raw 出口 Rgb8 下车 |
+| 再上车（resume） | 末端参数（如 W/S 对比度）变更时，从最近 checkpoint 恢复，只重跑 checkpoint 之后的站，上游重负载站不重跑 | raw：出口 Rgb8 checkpoint → LUT → 直方图 → 纹理 |
+
+**纯函数前提**：每站 `run(&mut Frame, cfg)` 是确定性纯像素变换——相同输入 +
+相同参数必得相同输出。checkpoint 恢复后重跑下游与整条重跑逐位一致，这是模型
+正确性的唯一前提（无损 CSC 已由全 256³ 采样单测钉死，23.3.2）。
+
+**哈希分层（支撑 resume）**：全量 `isp_hash`（§23.9）拆两层——**上游哈希**
+= `IspConfig::hash_key()` 全量，管控 checkpoint 陈旧；**下游哈希** = 仅末端
+显示参数（per-file contrast LUT），只使显示纹理陈旧、不使 checkpoint 失效。
+W/S 只动下游哈希 ⇒ checkpoint 命中，末端重放几十 ms；上游参数变化动上游哈希
+⇒ checkpoint 失效，整条重跑。
+
+**两个消费路径实例对照**：
+
+| | 标准图片（jpg/png…） | 非标 raw（bayer/nv12/yuv420…） |
+|---|---|---|
+| 上车点 | Rgb8（natives 熵解码原图） | dump 格式入口（23.5.2） |
+| checkpoint | 熵解码原图 CPU 缓存（`image_orig_cache_mb`） | pipe 出口 Rgb8 checkpoint |
+| W/S 再上车 | UI 线程从原图缓存查表毫秒级重建纹理，不二次熵解码 | 末端重放 worker：checkpoint → LUT → 直方图 |
+| 上游参数变更 | Tier 编排重跑（不变量） | checkpoint 失效整条重跑 |
+
+**边界决议**：标准图片路径**不迁移**到统一代码层——它已是本模型的实例
+（原图缓存 = checkpoint、UI 查表 = 末端重放），重构无收益高风险；raw 路径
+checkpoint 重放是第二个实例。二者语义同构、实现分离，共享同一份
+`contrast_lut` / `apply_lut_rgb8` 自由函数。落地落点：`rgb::contrast` 站
+常驻登记（决议 #35）；raw W/S 在 `refresh_contrast` 做 checkpoint 命中判定，
+命中走 imgview / rawdec 的末端重放 worker，未命中回退整帧重解。
 
 ## 23.6 配置
 
@@ -829,6 +868,12 @@ fn raw_hash(&self, _info: &RawFrameInfo) -> u64 { self.isp.hash_key() }   // Ima
 isp_hash()`"两段合成随 `[raw.demux.isp]` 删除）。对比视图 `RawFrameService`
 的 `RawPend` 同样持 `isp_hash`，幂等守卫含哈希——参数变化即重解。
 
+**哈希分层（2026-12-02，决议 #35 上下车模型）**：上述全量哈希即**上游哈希**，
+管控 checkpoint 陈旧；另设**下游哈希**仅覆盖末端显示参数（per-file contrast
+LUT 参数），只使显示纹理陈旧、不使 checkpoint 失效。raw 帧陈旧判定改走
+「帧号 + 下游哈希 + checkpoint 存在性」：上游哈希不变且 checkpoint 在 ⇒
+末端重放（23.5.4）；上游哈希变 ⇒ checkpoint 失效整帧重解。
+
 ## 23.10 性能预算
 
 24MP 16bit Bayer 一帧（单线程，标量实现）：
@@ -1039,10 +1084,12 @@ auto_bayer / bit_shift 流层）本就分散在 `play()` 内，重路由零重�
 | 32 | Bayer 域算法参数的 config 归属（2026-12-02 讨论，三轮递进） | **全部归 `[isp.*]` 全局节，`[[raw.demux]]` 只管容器解析**：demosaic / BLC / AWB / WBC 与 denoise / sharpen 平级，各自独立 struct 定义在站文件。否决首版 `[raw.demux.isp]` 表内嵌表（预设级 `RawIspParams`）——用户："raw demux 不是只是用来判断预设的吗？raw.demux 和 ISP 算法不要混在一起"。否决理由：①职责混淆（容器解析 vs 算法参数）；②BLC / WB 真实取值来自标定（手填）或逐帧统计（AWB），不需要按预设切换；③每算法独立 struct 才能让 config 编辑器按节直达站文件（#25 同款）。随删 `RawIspParams` / `RawLoad.raw_isp` / `RawFrameInfo.raw_isp` / `Frame::raw_isp` / `isp_hash()`，缓存键哈希单源 `IspConfig::hash_key()`（23.6.1 / 23.11 阶段 3 ⑥） |
 | 33 | BLC 自动估计是否可用（2026-12-02 追加） | **`[isp.blc] auto_blc` 显式开关，开 = 估计覆盖手动，关 = 手动**：与 #29 "只信手动"不矛盾——#29 否决的是**默认**自动施加；用户看过 INFO 推荐值、判断本场景可信后可开 `auto_blc`，按 CFA 四相位各扣各自 1% 分位估计（per-CFA）。形态与 #30 AWB 接管 WBC 同构（二选一不相乘）。平坦场扣黑风险由文档明示，不加护栏（#29 已证护栏无效）（23.6.3） |
 | 34 | RGB 域亮度调节形态（2026-12-02 追加） | **新增 `rgb::gamma` 站，`[isp.gamma] gamma` 全局 config，位置 CCM 后 / resize 前**：幂律 `out = 255·(in/255)^(1/γ)`，与 contrast（W/S per-file、线性斜率、不动中间调）分工明确——gamma 搬中间调、不动色彩平衡。**`γ = 1` 即不登记是 #28 "全部用 bypass" 的唯一例外**：单标量值即恒等映射，无"配了 1.0 却想生效"的语义空间；`bypass` 键仍保留同构（23.6.4） |
+| 35 | W/S 调 raw 对比度是否整帧重解（2026-12-02 讨论） | **末端 checkpoint 重放，不整帧重解**（用户提出 pipe 上下车模型，23.5.4）：pipe 出口 Rgb8 缓存为 checkpoint，W/S 仅末端 LUT + 直方图重放（数百 ms → 几十 ms）；`rgb::contrast` 站从恒 bypass 死接线改为**常驻登记**（仅无 LUT 时 run 期 skip）——修正此前 W/S LUT 注入 `Frame` 后因站未登记实际不执行的静默失效；标准图片路径不迁移（已是模型实例），二者语义同构实现分离 |
 
 ### 待决策
 
-无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#34。
+无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#35
+（#35 上下车模型 checkpoint / resume，代码随决议落地）。
 实施按 23.11 四阶段推进，阶段 0~2 与阶段 3 ①④⑤⑥ 已全部落地，
 `[isp.blc] auto_blc`（#33）与 `rgb::gamma`（#34）已落地，剩余仅
 阶段 3 ③ encode 接入按需启动。
