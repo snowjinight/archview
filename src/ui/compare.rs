@@ -759,11 +759,7 @@ impl App {
         self.compare_request_raw_frames();
         // image 栏自愈（被挤出/在途丢失一帧内补发，同 heal_current_image）；
         // 源未落地（landed=false）不请求——防 img_fallback 确定性污染
-        let (heals, master_idx, master_landed): (
-            Vec<(ImgKey, ImageSource, String)>,
-            Option<usize>,
-            Option<bool>,
-        ) = {
+        let (heals, unlanded): (Vec<(ImgKey, ImageSource, String)>, Vec<usize>) = {
             let Some(s) = &self.compare else { return };
             let heals = s
                 .panes
@@ -773,10 +769,23 @@ impl App {
                 .filter(|p| p.landed)
                 .map(|p| (p.key, p.source.clone(), p.name.clone()))
                 .collect();
-            // 主栏是否已落地（landed 缓存）：false = 未落地 → 可触发解压会话
-            let mi = s.panes.get(s.master).map(|p| p.idx);
-            let landed = s.panes.get(s.master).map(|p| p.landed);
-            (heals, mi, landed)
+            // 未落地且需要源文件的栏（主栏优先，其余按栏序）：解压会话
+            // 触发候选队列。动画 webp（Unsupported）与 RawErr（raw 预设
+            // 解析失败）不消费源文件，不参与触发
+            let needs_source =
+                |p: &ComparePane| matches!(p.kind, PaneKind::Image | PaneKind::Raw(_));
+            let mut unlanded = Vec::new();
+            if let Some(m) = s.panes.get(s.master) {
+                if !m.landed && needs_source(m) {
+                    unlanded.push(m.idx);
+                }
+            }
+            for (i, p) in s.panes.iter().enumerate() {
+                if i != s.master && !p.landed && needs_source(p) {
+                    unlanded.push(p.idx);
+                }
+            }
+            (heals, unlanded)
         };
         let max_dim = self.cfg.image.image_max_dim;
         for (key, source, name) in heals {
@@ -806,18 +815,19 @@ impl App {
                 }
             }
         }
-        // 解压会话触发：主栏为非流式源、未落地、当前解压会话未覆盖主栏时
-        // 重定向 start_extract（solid 包 compute_batch 滑窗通常顺带解出窗口
-        // 其它栏）。防重试风暴：密码框在场（Failed(is_pwd) 已触发）或错误
-        // 横幅在场（Failed 其它错误已报）时不再触发，等用户处理
-        if let Some(mi) = master_idx {
-            if master_landed == Some(false) && self.pw_prompt.is_none() && self.error.is_none() {
-                let covered = self
-                    .extract
-                    .as_ref()
-                    .is_some_and(|j| j.entry_idx == mi || j.pending.contains_key(&mi));
-                if !covered {
-                    self.start_extract(mi);
+        // 解压会话触发：窗口内任一需要源的栏未落地时，按"主栏优先、栏序
+        // 接力"重定向 start_extract。一次只发一个：redirect 重建 pending 会
+        // 丢弃旧目标（extract.rs），连发候选会互相踩踏永不落地；会话
+        // pending 非空（有批在解）时等排空再发下一项——SingleFile 非固态
+        // 包每批只解锚点一项，前项 FileDone 置位 landed 后下一轮 tick 接力
+        // 下一栏；solid 包 compute_batch 滑窗通常一次覆盖整窗，后续栏多为
+        // 已落地直接跳过。防重试风暴：密码框在场（Failed(is_pwd) 已触发）
+        // 或错误横幅在场（Failed 其它错误已报）时不再触发，等用户处理
+        if self.pw_prompt.is_none() && self.error.is_none() {
+            let busy = self.extract.as_ref().is_some_and(|j| !j.pending.is_empty());
+            if !busy {
+                if let Some(&idx) = unlanded.first() {
+                    self.start_extract(idx);
                 }
             }
         }
