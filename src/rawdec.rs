@@ -25,7 +25,7 @@ use std::time::Instant;
 /// 参数（rawvideo demuxer 拼参）；`bit_shift` = 流层每 u16 采样左移位数
 /// （0 = 不位移，仅快路径 zvf:// 生效）；`auto_bayer` = pixfmt 为伪格式
 /// bayer_auto16le，装载前须经 resolve_auto_bayer 读首帧探测排列并替换
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RawLoad {
     pub(crate) w: u32,
     pub(crate) h: u32,
@@ -289,7 +289,6 @@ pub(crate) fn pixel_data_from_frame(
     data: &[u8],
 ) -> Result<(crate::isp::PixelData, crate::isp::PixelFormat), String> {
     use crate::isp::plane::{Bayer16, Cfa, Plane, Rgb8, Yuv400, Yuv420};
-    use crate::isp::PixelFormat;
     let (w, h) = (info.w, info.h);
     let (wu, hu) = (w as usize, h as usize);
     let bits = 16u32.saturating_sub(info.bit_shift);
@@ -385,7 +384,7 @@ pub(crate) fn pixel_data_from_frame(
 /// **新增格式约束**：此处新增支持时，必须同步扩展 `probe_raw_pixel` 的
 /// 格式分派（探针集 = 软解集，两处 match 逐条对应），否则新格式栏可看
 /// 不可探针。
-fn soft_decodable(pixfmt: &str, auto_bayer: bool) -> bool {
+pub(crate) fn soft_decodable(pixfmt: &str, auto_bayer: bool) -> bool {
     let p = pixfmt.to_ascii_lowercase();
     auto_bayer
         || p == "gray"
@@ -394,6 +393,17 @@ fn soft_decodable(pixfmt: &str, auto_bayer: bool) -> bool {
         || p == "yuv420p"
         || p == "rgb24"
         || (p.starts_with("bayer_") && p.ends_with("16le"))
+}
+
+/// 路由判定（§23.7，决议 #27）：raw dump 命中预设后是否走软解纹理路径
+/// 而非 mpv rawvideo。四条件 AND：`[isp] raw_pipe` 总开关 && 格式软解
+/// 支持 && 分辨率 ≤ `raw_max_pixels`（软解吞吐硬约束：24MP 一帧
+/// 百 ms 级，实时不可达）。调用方（play / load_extracted）在
+/// `raw_demux_opts` 返回 `Some(rl)` 后调用；`rl.w/h` 已含文件名兜底解析
+pub(crate) fn raw_soft_route(cfg: &Config, rl: &RawLoad) -> bool {
+    cfg.isp.raw_pipe
+        && soft_decodable(&rl.pixfmt, rl.auto_bayer)
+        && u64::from(rl.w) * u64::from(rl.h) <= cfg.isp.raw_max_pixels
 }
 
 /// raw dump 栏的帧参数（raw_demux_opts 校验通过后派生；播放路径不受影响）
@@ -455,6 +465,9 @@ pub(crate) struct RawFrameTex {
     /// 本帧显示对比度（per-file 步数 n，0=原值）：缓存随 contrast 陈旧判定——
     /// W/S 调对比度后同帧按新 contrast 重发重解（raw 无熵编码重解几十 ms）
     pub(crate) contrast: i32,
+    /// 全局 `[isp]` 参数哈希（§23.9，`IspConfig::hash_key`）：同帧同对比度
+    /// 但 demosaic 算法 / BLC / WB 等参数变更 → 视为不同产物重解
+    pub(crate) isp_hash: u64,
     pub(crate) tex: egui::TextureHandle,
     /// 本帧直方图（软解线程顺手算，与纹理同源同帧）：对比模式 Ctrl+H
     /// 直方图覆盖层用，显示帧与直方图永远一致（保留旧帧时直方图同旧）
@@ -533,6 +546,9 @@ struct RawPend {
     gen: u64,
     /// 调度器提交令牌（读段超时剔除时 cancel_token 摘队）
     token: u64,
+    /// 提交时的全局 `[isp]` 哈希（`IspConfig::hash_key`）：产物落地时
+    /// 写进 RawFrameTex 供后续幂等守卫比对
+    isp_hash: u64,
 }
 
 /// raw 帧解码服务（与 ImageService 并列，同一数据源不同消费者）
@@ -617,10 +633,15 @@ impl RawFrameService {
         contrast: i32,
     ) {
         let fi = frame_idx.min(info.frame_count.saturating_sub(1));
+        // 全局 `[isp]` 参数哈希（§23.9；BLC / AWB / WBC / demosaic 都在
+        // `[isp.*]` 全局节，RawFrameInfo 不再携带预设级参数）
+        let hash = self.isp.hash_key();
+        // 幂等守卫三要素：帧号 + contrast + ISP 哈希（§23.9）——任一变更即
+        // 视为不同产物重发；在途同键 / 确定性失败不再重发
         if self
             .frames
             .get(&key)
-            .is_some_and(|t| t.idx == fi && t.contrast == contrast)
+            .is_some_and(|t| t.idx == fi && t.contrast == contrast && t.isp_hash == hash)
             || self.pending.contains_key(&(key, fi, contrast))
             || self.errs.contains_key(&key)
         {
@@ -635,6 +656,7 @@ impl RawFrameService {
                 decode_at: None,
                 gen: seq,
                 token: seq,
+                isp_hash: hash,
             },
         );
         let work_source = source.clone();
@@ -829,7 +851,12 @@ impl RawFrameService {
                         );
                         continue;
                     }
-                    self.pending.remove(&(m.key, m.idx, m.contrast));
+                    // 占位出队时取走提交期哈希（产物元数据：后续幂等守卫比对）
+                    let isp_hash = self
+                        .pending
+                        .remove(&(m.key, m.idx, m.contrast))
+                        .map(|p| p.isp_hash)
+                        .unwrap_or(0);
                     match m.res {
                         Ok((img, _native, hist)) => {
                             let tex = self.ctx.load_texture(
@@ -842,6 +869,7 @@ impl RawFrameService {
                                 RawFrameTex {
                                     idx: m.idx,
                                     contrast: m.contrast,
+                                    isp_hash,
                                     tex,
                                     hist,
                                 },
@@ -1344,13 +1372,17 @@ fn open_frame_reader(source: &ImageSource) -> Result<FrameReader, String> {
         ImageSource::File(p) => Ok(FrameReader::F(
             std::fs::File::open(p).map_err(|er| format!("打开缓存文件失败: {er}"))?,
         )),
+        // 序列载荷：解包到内层读源（递归一层即到底——RawSeqInfo.source 只
+        // 会是 Stream/File，Raw 变体不再嵌套 Raw）
+        ImageSource::Raw(seq) => open_frame_reader(&seq.source),
     }
 }
 
 /// 读段（调度器读线程调用，设计 §19）：打开读取器 + bayer_auto16le
 /// 首帧排列探测（探测结果改写 info 且回传名供 UI 缓存）+ 目标帧整帧字节
-/// 读取（第 k 帧 = k×frame_bytes 精确寻址）。纯 IO，不做任何像素转换
-fn read_frame_bytes(
+/// 读取（第 k 帧 = k×frame_bytes 精确寻址）。纯 IO，不做任何像素转换。
+/// pub(crate)：单栏 raw 软解（ImageService::Raw 变体）与对比视图共用同一读段
+pub(crate) fn read_frame_bytes(
     source: &ImageSource,
     info: &mut RawFrameInfo,
     frame_idx: usize,
@@ -1380,11 +1412,13 @@ fn read_frame_bytes(
 }
 
 /// 解码段（纯 CPU，源字节已在内存）：帧字节 → isp 入口像素 →
-/// `build_pipe(entry, Rgb8, cfg, Tier::Raw).run`（结构站 + `[isp.*]` 增强站
-/// + per-file contrast LUT）+ 直方图统计（显示帧与直方图同源）。
+/// `build_pipe(entry, Rgb8, cfg, Tier::Raw).run`（Bayer 域四站 + `[isp.*]`
+/// 增强站 + per-file contrast LUT）+ 直方图统计（显示帧与直方图同源）。
 /// raw 帧软解与直方图两个消费者共用同一 pipe 同一份参数（决议 #14）。
-/// 不做 bit_shift 位移——`bits = 16 − bit_shift` 元数据交 isp 站（§23.4）
-fn convert_frame(
+/// 不做 bit_shift 位移——`bits = 16 − bit_shift` 元数据交 isp 站（§23.4）。
+/// 全部算法参数来自 `isp: &IspConfig`（`[isp.*]` 全局节）。
+/// pub(crate)：单栏 raw 软解（ImageService::Raw 变体）共用本段
+pub(crate) fn convert_frame(
     info: &RawFrameInfo,
     data: &[u8],
     contrast: i32,
@@ -1396,8 +1430,6 @@ fn convert_frame(
     let pipe = build_pipe(entry, PixelFormat::Rgb8, isp, Tier::Raw)?;
     let mut frame = Frame::new(px);
     frame.contrast_lut = crate::imgview::contrast_lut(contrast);
-    // 预设级 Bayer 参数：阶段 3 接 config，当前默认（gradient）
-    frame.raw_isp = Some(crate::isp::RawIspParams::default());
     pipe.run(&mut frame, isp)?;
     let rgb = frame.take_px().into_rgb8()?;
     let pixels: Vec<egui::Color32> = rgb
@@ -1564,6 +1596,21 @@ fn resolve_info_bayer(
 mod tests {
     use super::*;
 
+    /// 测试用：RawFrameInfo 字面量省略帧元数据（生产侧由 raw_frame_info 派生）
+    impl Default for RawFrameInfo {
+        fn default() -> Self {
+            Self {
+                w: 0,
+                h: 0,
+                pixfmt: String::new(),
+                fps: 0.0,
+                bit_shift: 0,
+                auto_bayer: false,
+                frame_bytes: 0,
+                frame_count: 1,
+            }
+        }
+    }
     /// 均值统计版探测对噪声/纹理稳健（旧逐像素差分版在这两类数据上会误判
     /// 不可靠）+ 门限无量纲（位深/对齐缩放不变）
     #[test]
@@ -1667,6 +1714,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 48,
             frame_count: 1,
+            ..Default::default()
         };
         let src = ImageSource::File(std::path::PathBuf::from("nonexistent.bin"));
         svc.request(key, &src, &info, 0, 0);
@@ -1714,6 +1762,7 @@ mod tests {
             height: 48,
             fps: 10.0,
             bit_shift: 0,
+            ..Default::default()
         }];
         let key2: ImgKey = (0, 1);
         svc.request(key2, &src, "sensor.bin", 12345, &bad, 0);
@@ -1743,6 +1792,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 8,
             frame_count: 1,
+            ..Default::default()
         };
         let d: Vec<u8> = [0x0ABCu16, 0x1234].iter().flat_map(|v| v.to_le_bytes()).collect();
         let (px, fmt) = pixel_data_from_frame(&info, &d).unwrap();
@@ -1774,6 +1824,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 3,
             frame_count: 1,
+            ..Default::default()
         };
         let (px, fmt) = pixel_data_from_frame(&info, &[0u8, 128, 255]).unwrap();
         assert_eq!(fmt, crate::isp::PixelFormat::Yuv400);
@@ -1837,6 +1888,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: (w * h * 3 / 2) as u64,
             frame_count: 2,
+            ..Default::default()
         };
         let src = ImageSource::File(p.clone());
         let uv = egui::vec2(3.0 / 4.0, 2.0 / 4.0);
@@ -1869,6 +1921,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 16,
             frame_count: 1,
+            ..Default::default()
         };
         let src = ImageSource::File(p);
         // 采样 (3,1) → 对齐 2×2 块起点 (2,0)：行 0 [101,201]、行 1 [301,401]
@@ -1908,6 +1961,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 4,
             frame_count: 1,
+            ..Default::default()
         };
         let src = ImageSource::File(p);
         match probe_raw_pixel(&src, &info, 0, egui::vec2(0.5, 0.0)).unwrap() {
@@ -1934,6 +1988,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 12,
             frame_count: 1,
+            ..Default::default()
         };
         let src = ImageSource::File(p);
         // 采样 (3,0) → 色度 (1,0)：Y=77、U=66、V=88
@@ -1956,6 +2011,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 6,
             frame_count: 1,
+            ..Default::default()
         };
         let src = ImageSource::File(p);
         match probe_raw_pixel(&src, &info, 0, egui::vec2(0.75, 0.0)).unwrap() {
@@ -1981,6 +2037,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 12,
             frame_count: 1,
+            ..Default::default()
         };
         let mut d = vec![0u8; 12];
         d[2] = 255;
@@ -2024,6 +2081,7 @@ mod tests {
             auto_bayer: false,
             frame_bytes: 6,
             frame_count: 1,
+            ..Default::default()
         };
         let (px, fmt) = pixel_data_from_frame(&info, &[10, 20, 30, 1, 2, 3]).unwrap();
         assert_eq!(fmt, crate::isp::PixelFormat::Rgb8);
@@ -2048,8 +2106,10 @@ mod tests {
             auto_bayer: false,
             frame_bytes: fb,
             frame_count: 1,
+            ..Default::default()
         };
-        // bayer_rggb16le 12bit：16×16 全 2000 → (125,125,125)
+        // bayer_rggb16le 12bit：16×16 全 2000 → (125,125,125)（默认 [isp]：
+        // BLC 不扣 / AWB 关 / 增益恒等，结构站直通）
         let d: Vec<u8> = vec![2000u16; 256].iter().flat_map(|v| v.to_le_bytes()).collect();
         let (img, native, _) = convert_frame(&mk("bayer_rggb16le", 16, 16, 512), &d, 0, &cfg).unwrap();
         assert_eq!(native, [16, 16]);
@@ -2097,7 +2157,7 @@ mod tests {
         // yuv420p 在软解支持名单内（独立 UV 平面，见 yuv420p_to_rgb）
         let rl2 = RawLoad {
             pixfmt: "yuv420p".into(),
-            ..rl
+            ..rl.clone()
         };
         let info2 = raw_frame_info(&rl2, size).unwrap();
         assert_eq!(info2.frame_bytes, (1920 * 1080 * 12 / 8) as u64);
@@ -2107,6 +2167,44 @@ mod tests {
             ..rl
         };
         assert!(raw_frame_info(&rl3, size).is_err());
+    }
+
+    /// 路由判定矩阵（§23.7，决议 #27）：`raw_pipe` 总开关 × 格式软解支持
+    /// × `raw_max_pixels` 阈值边界（恰等于上限 = 放行；超 1 像素 = 回 mpv）
+    #[test]
+    fn raw_soft_route_路由矩阵() {
+        let mut cfg = Config::default();
+        let mk = |pixfmt: &str, w: u32, h: u32, auto: bool| RawLoad {
+            w,
+            h,
+            pixfmt: pixfmt.into(),
+            fps: 25.0,
+            bit_shift: 0,
+            auto_bayer: auto,
+        };
+        // 默认：raw_pipe=true，上限 24M
+        assert!(cfg.isp.raw_pipe);
+        // 三入口全放行：bayer / nv12 / gray
+        assert!(raw_soft_route(&cfg, &mk("bayer_auto16le", 4000, 3000, true)));
+        assert!(raw_soft_route(&cfg, &mk("nv12", 1920, 1080, false)));
+        assert!(raw_soft_route(&cfg, &mk("gray", 7680, 3120, false)));
+        // 总开关关：全部回 mpv（ISP on/off 对比总闸）
+        cfg.isp.raw_pipe = false;
+        assert!(!raw_soft_route(&cfg, &mk("bayer_auto16le", 4000, 3000, true)));
+        assert!(!raw_soft_route(&cfg, &mk("nv12", 1920, 1080, false)));
+        cfg.isp.raw_pipe = true;
+        // 不支持软解的格式（yuv444p / bayer_rggb8）：回 mpv
+        assert!(!raw_soft_route(&cfg, &mk("yuv444p", 1920, 1080, false)));
+        assert!(!raw_soft_route(&cfg, &mk("bayer_rggb8", 1920, 1080, false)));
+        // 阈值边界：6000×4000 = 24,000,000 恰等于上限 → 放行；6001×4000 超 → 回 mpv
+        assert!(raw_soft_route(&cfg, &mk("bayer_auto16le", 6000, 4000, true)));
+        assert!(!raw_soft_route(&cfg, &mk("bayer_auto16le", 6001, 4000, true)));
+        // 阈值可调：调大后同一文件放行
+        cfg.isp.raw_max_pixels = 25_000_000;
+        assert!(raw_soft_route(&cfg, &mk("bayer_auto16le", 6001, 4000, true)));
+        // 调小到 0：全部回 mpv
+        cfg.isp.raw_max_pixels = 0;
+        assert!(!raw_soft_route(&cfg, &mk("gray", 1, 1, false)));
     }
 
     fn test_sched() -> Arc<crate::iosched::IoScheduler> {
@@ -2123,7 +2221,7 @@ mod tests {
         let now = Instant::now();
         svc.pending.insert(
             ((9, 0), 3, 0),
-            RawPend { at: now, decode_at: None, gen: 1, token: 1 },
+            RawPend { at: now, decode_at: None, gen: 1, token: 1, isp_hash: 0 },
         );
         // 窗口内保留：条目不动
         svc.retain(&[(9, 0)]);

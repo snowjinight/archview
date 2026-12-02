@@ -241,6 +241,9 @@ impl App {
         }
         let mut vol_delta = 0i64;
         let (mut do_pause, mut do_mute, mut step_entry) = (false, false, 0i32);
+        // 图片模式帧步进（←/→，统一键位模型 §23.8.1）：多帧 raw 软解序列
+        // 游标 ±1；非多帧序列按键失效（不落回翻文件）
+        let mut step_frame = 0i32;
         // 方向键 tap/hold 手势：本次按下的方向（-1/+1，0=无新按下）。
         // 按下只登记；释放 < 阈值补发单次动作、≥ 阈值由 arrow_hold_fire
         // 转连发链（见 ARROW_HOLD_DELAY 与 arrow_hold_fire）
@@ -375,12 +378,14 @@ impl App {
                         false
                     }
                     egui::Key::ArrowLeft if img_mode => {
-                        // 图片模式：←=上一张（视频=seek ±5s，见下方兜底臂）
-                        step_entry = -1;
+                        // 图片模式 ←/→ = **帧步进**（统一键位模型 §23.8.1）：
+                        // 多帧 raw 软解序列游标 −1；单帧/普通图片**失效**（翻
+                        // 文件改用 PgUp/PgDn，所有模态恒可用的粗步进通道）
+                        step_frame = -1;
                         false
                     }
                     egui::Key::ArrowRight if img_mode => {
-                        step_entry = 1;
+                        step_frame = 1;
                         false
                     }
                     egui::Key::ArrowLeft => {
@@ -585,6 +590,11 @@ impl App {
         }
         if step_entry != 0 {
             self.play_adjacent(step_entry, step_entry > 0);
+        }
+        // ←/→ 帧步进：仅多帧 raw 序列消费（raw_frame_step 返回 false =
+        // 单帧/非 raw，按键失效不翻文件——翻文件走 PgUp/PgDn）
+        if step_frame != 0 {
+            self.raw_frame_step(step_frame);
         }
         // 图片缩放键：+/− 步进（锚视口中心），0=100%，Home=适应窗口
         if zoom_in {
@@ -924,13 +934,23 @@ impl App {
         }
     }
 
-    /// 当前播放的条目是否是图片
+    /// 当前播放的条目是否是图片。**路由即模态**（§23.7，决议 #18）：
+    /// raw dump 命中软解路由（raw_soft_route_of：raw_pipe 开 + 软解支持
+    /// + ≤ 阈值 + 未回退）按图片域处理——标签页归类 / 同类跳转 /
+    /// is_video_playing 显隐全部跟随；关算法或超阈值回视频域走 mpv
     pub(super) fn playing_is_image(&self) -> bool {
-        self.archive
-            .as_ref()
-            .and_then(|a| self.playing.map(|i| &a.entries[i]))
-            .map(|e| self.cfg.is_image_ext(&e.name))
-            .unwrap_or(false)
+        let Some(i) = self.playing else { return false };
+        let Some(a) = self.archive.as_ref() else { return false };
+        let Some(e) = a.entries.get(i) else { return false };
+        self.cfg.is_image_ext(&e.name) || self.raw_soft_route_of(i).is_some()
+    }
+
+    /// 条目归类（路由即模态，rebuild_view / play_adjacent 共用）：图片扩展名
+    /// 或 raw 软解路由命中 = 图片类；其余（含未命中软解的 raw 预设）= 视频类
+    pub(super) fn entry_is_image_kind(&self, entry_idx: usize) -> bool {
+        let Some(a) = self.archive.as_ref() else { return false };
+        let Some(e) = a.entries.get(entry_idx) else { return false };
+        self.cfg.is_image_ext(&e.name) || self.raw_soft_route_of(entry_idx).is_some()
     }
 
     /// 视频播放中：seekbar / 音量组的统一显隐判据。未打开（playing None）、
@@ -950,15 +970,16 @@ impl App {
         let Some(a) = &self.archive else { return };
         // 未播放：类型由当前标签页决定
         let (cur, want_video) = match self.playing {
-            Some(i) => (i, self.cfg.is_video_ext(&a.entries[i].name)),
+            Some(i) => (i, !self.entry_is_image_kind(i)),
             None => (usize::MAX, self.list_tab == ListTab::Video),
         };
-        // 过滤视图里同类型的条目序列
+        // 过滤视图里同类型的条目序列（路由即模态：raw 软解命中归图片类，
+        // 与 rebuild_view 分类同一谓词 entry_is_image_kind）
         let same_kind: Vec<usize> = a
             .view
             .iter()
             .copied()
-            .filter(|&i| self.cfg.is_video_ext(&a.entries[i].name) == want_video)
+            .filter(|&i| !self.entry_is_image_kind(i) == want_video)
             .collect();
         if same_kind.is_empty() {
             return;
@@ -1000,7 +1021,10 @@ impl App {
 
     /// 图片自动播放（PPT 式翻页）：间隔到了切下一张；手动切换会重置计时。
     /// 到期翻页由精确排帧唤醒（mod.rs 心跳决策 `request_repaint_after
-    /// (slideshow_rest)`），无需周期心跳轮询
+    /// (slideshow_rest)`），无需周期心跳轮询。
+    /// **统一键位模型**（§23.8.1）：多帧 raw 软解序列的 Space = 幻灯片
+    /// **逐帧**（当前上下文最细的活跃序列），末帧停住（不翻文件）；单帧 /
+    /// 普通图片 = 翻文件（现状）
     pub(super) fn slideshow_tick(&mut self, ctx: &egui::Context) {
         if !self.slideshow_on || !self.playing_is_image() {
             return;
@@ -1013,6 +1037,18 @@ impl App {
             return;
         }
         if now - self.slideshow_anchor >= self.cfg.ui.slideshow_secs {
+            // 多帧 raw：逐帧自动播放（游标 +1；末帧 raw_step 钳制不动 = 停住）
+            let multi_raw = self
+                .tex_image_key()
+                .and_then(|k| self.img.raw_cursor(k))
+                .is_some_and(|(_, n)| n > 1);
+            if multi_raw {
+                if let Some(k) = self.tex_image_key() {
+                    self.slideshow_anchor = now;
+                    self.img.raw_step(k, 1);
+                }
+                return;
+            }
             // 自动翻页不触发"打开下一个压缩包"询问（到最后一张停住）
             self.play_adjacent(1, false);
         }

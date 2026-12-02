@@ -1,7 +1,9 @@
 # 23. ISP 算法层与 RAW/YUV 软解管线
 
-> 状态：**设计定稿（2026-12-01 讨论定案，决议 #1~#28 全记录）；阶段 0 / 1
-> 已实施，阶段 2~3 待做**（实施状态见 23.11）。本节
+> 状态：**设计定稿（2026-12-01 讨论定案，决议 #1~#28；2026-12-02 追加
+> #29~#32）；阶段 0 / 1 / 2 已实施，阶段 3 的 ① demosaic 配置 ④ BLC/AWB/WBC
+> ⑤ pipe 日志 ⑥ config 归属修正（Bayer 域四站归 `[isp.*]`）已实施、② 外部
+> CFA 算法接入被梯度内核取代、③ encode 接入按需未做**（实施状态见 23.11）。本节
 > 回答三个问题：raw 软解像素算法放哪、
 > 什么时候绕开 mpv 走软解、imgview 的观感增强链如何与 raw 共享一份算法实现。
 > 前置阅读：[§13.6](13_渲染架构迁移.md)（RAW 媒体链路）、[§13.4](13_渲染架构迁移.md)
@@ -72,14 +74,14 @@ flowchart LR
 |---|---|---|
 | `rawdec.rs` | 预设解析 / 整除校验 / 文件名兜底 / CFA 探测 / `read_frame_bytes` / 探针 / 服务状态机 | config、vfs、iosched |
 | `isp/` | 全部像素算法。**纯函数**：输入平面 + 参数，输出平面。不读文件、不读 config、不依赖 egui（`ColorImage` 转换放 imgview 侧） | 仅内部 `Plane<T>` |
-| `imgview.rs` | 解码调度 / 两档纹理 / LRU / 看门狗 / 预取；从 config 组装 `IspParams`；调用 isp | config、isp、iosched |
+| `imgview.rs` | 解码调度 / 两档纹理 / LRU / 看门狗 / 预取；从 config 组装 `IspConfig`；调用 isp | config、isp、iosched |
 | `ui/` | 路由决策（走 mpv 还是软解）、per-file 参数注入、帧游标驱动 | — |
 
 **算法层目录结构**（按**输入格式**分目录，不按"域"分——见 23.3）：
 
 ```text
 isp/
-  mod.rs        PixelFormat / PixelData / IspConfig / RawIspParams + DemosaicAlgo + build_pipe（站序列组装）
+  mod.rs        PixelFormat / PixelData / IspConfig + DemosaicAlgo / DenoiseAlgo + build_pipe（站序列组装）
   plane.rs      平面类型：Bayer16 / Rgb8 / Yuv444 / Yuv420 / Yuv400 + Cfa（四排列，px_type 与
                 bayer_mode^pos 约定等价）+ PxType（Gr/R/B/Gb）+ 桥接 image crate 的转换
   csc/          色彩空间转换（每变换一文件）
@@ -87,11 +89,13 @@ isp/
     yuv444_to_rgb8.rs    无损逆变换
     up420_to_444.rs      色度上采样（Yuv420 → Yuv444，有损方向；MPEG-2 type-1 位置双线性）
     up400_to_444.rs      Yuv400 → Yuv444（U=V=128 填充，无损；gray16le 位深归一在此）
-  bayer/        Bayer16 输入
-    demosaic.rs          去马赛克站（按 RawIspParams.demosaic 分派内核；位深归一并入）
+  bayer/        Bayer16 输入（pipe 拓扑序）
+    black_level.rs       黑电平站 BLC + BlackLevelConfig（[isp.blc]）：手动扣减；默认不扣，INFO 报 1% 分位估计供推荐（23.6.3）
+    awb.rs               自动白平衡站 + AwbConfig（[isp.awb]）：灰世界逐帧 rgain/bgain，开时接管 WBC（不改像素，产边车）
+    wbc.rs               白平衡校正站 + WbcConfig（[isp.wbc]）：R 位 × rgain、B 位 × bgain（Q16 定点）
+    demosaic.rs          去马赛克站 + DemosaicConfig（[isp.demosaic]，按 algo 分派内核；位深归一并入）
     demosaic_bilinear.rs 内核：双线性（占位 / 对照）
     demosaic_gradient.rs 内核：梯度导向（ICIP 2010 定点移植，默认）
-    （black_level / wb 阶段 3）
   yuv444/       Yuv444 输入——全部只改目标平面（默认 Y），其余平面直通
     denoise_guided.rs
     denoise_bilateral.rs
@@ -109,7 +113,7 @@ isp/
 在 `build_pipe` 拓扑表登记一行，不动其他文件。
 
 **依赖方向不变量**：`isp` 不依赖 `config` / `egui` / `imgview` / `rawdec`。
-参数以 `IspParams` 值传入，由 imgview 从 config 组装一次。算法层可以在没有 UI
+参数以 `IspConfig` 值传入，由 imgview 从 config 组装一次。算法层可以在没有 UI
 的测试里直接跑；encode 引擎未来接入也零改动。
 
 ## 23.3 算法层的 pipe 模型
@@ -212,14 +216,14 @@ strength 量纲不变），写回时只改高 8 位、保留余数——**算法
 虽然每站可独立 bypass，但**站的顺序是固定的**——没有需求支持用户重排：
 
 ```text
-Bayer16 ─→ [black_level] ─→ [wb] ─→ [demosaic] ─→ Rgb8
-                                                     │
-Yuv420 ─→ [chroma_denoise] ─→ [up420→444] ────────→ Yuv444
-                                                     │
-Yuv400 ─→ [up400→444（U=V=128 填充）] ────────────→ Yuv444
-                                                     │
-Rgb8 ─→ [csc: rgb8→yuv444] ──────────────────────→ Yuv444
-                                                     │
+Bayer16 ─→ [black_level] ─→ [awb] ─→ [wbc] ─→ [demosaic] ─→ Rgb8
+                                                           │
+Yuv420 ─→ [chroma_denoise] ─→ [up420→444] ──────────────→ Yuv444
+                                                           │
+Yuv400 ─→ [up400→444（U=V=128 填充）] ──────────────────→ Yuv444
+                                                           │
+Rgb8 ─→ [csc: rgb8→yuv444] ──────────────────────────────→ Yuv444
+                                                           │
                                      ┌────────────────────────────────────────┐
                                      ▼
                    Yuv444 ─→ [denoise] ─→ [sharpen] ─→ [csc: yuv444→rgb8] ─→ Rgb8
@@ -232,6 +236,13 @@ Rgb8 ─→ [csc: rgb8→yuv444] ───────────────�
 demosaic 站**直接输出 Rgb8**（插值 + 位深归一一体，签名 `Bayer16 → Rgb8`）——
 这是为对齐后续替换的外部 CFA 算法（用户决议 2026-12-01：用户提供输入 bayer
 raw、输出 RGB888 的 demosaic），pipe 其余部分对该替换零感知。
+
+Bayer 入口四站（black_level / awb / wbc / demosaic）在 Bayer16 域**原地改写
+或只产边车**，顺序固定：先扣黑电平（AWB 的灰世界统计必须在扣完 OB 的数据上
+算，否则底噪被当成"灰色"拉低增益），再 AWB 统计增益，再 WBC 施加（23.6.3），
+最后 demosaic 转域。四站都是 `[isp.*]` 标准算法模块，build 期 `bypass` 过滤
+（AWB 登记则 WBC 强制登记）；demosaic `bypass = true` 时 build 报错——Bayer16
+入口不插值无法出 Rgb8，对照效果切 `algo`。
 
 `build_pipe(entry, exit, params)` 按这张图取 entry→exit 路径上的站，过滤掉
 bypass 站。三个消费者的路径：
@@ -321,7 +332,7 @@ flowchart LR
 
 **两个消费者共用本节 pipe 与同一份参数**（用户决议 2026-12-01）：分栏对比视图
 软解（`convert_frame` 路径）与单栏软解（`ImageSource::Raw`，23.8）只是请求
-入口不同，算法层完全同一条 pipe、同一份 `IspParams` / `RawIspParams`——
+入口不同，算法层完全同一条 pipe、同一份 `IspConfig`——
 否则同一帧在两个视图里观感不同。
 
 ```mermaid
@@ -356,8 +367,8 @@ sharpen → csc。
 一视同仁。这是 pipe 模型的自然结果，不再需要单独的"不变量"条款；但仍需单测
 钉死 `csc` 的 Y 与 `nv12_to_rgb` 老路径的 Y 在中性灰上一致。
 
-**demosaic 实现（阶段 1 落地，2026-12-01）**：`bayer::demosaic` 站按预设级
-参数 `RawIspParams::demosaic` 分派到两内核，站签名 `Bayer16 → Rgb8`、位深
+**demosaic 实现（阶段 1 落地，2026-12-01）**：`bayer::demosaic` 站按
+`[isp.demosaic] algo` 分派到两内核，站签名 `Bayer16 → Rgb8`、位深
 归一并入本站（`(v << (16−bits)) >> 8`）：
 
 | 内核 | config 值 | 算法 | 说明 |
@@ -400,29 +411,51 @@ Yuv444 出——省一条 pipe 路径，亮度 bin 与 R/G/B bin 来源一致。
 映射，消费者只负责"组装一次 + 透传"。
 
 > **实施状态（阶段 0，2026-12-01 落地）**：config 结构为**每算法一个子节**
-> （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]`），
+> （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]`，
+> 2026-12-02 追加 `[isp.blc]` / `[isp.awb]` / `[isp.wbc]` / `[isp.demosaic]`），
 > 每个子节映射一个独立 struct（`SharpenConfig` / `DenoiseConfig` /
-> `AntiringConfig` / `CcmConfig`，站文件直接持有，config 编辑器按节跳转直达
-> 算法）；总 struct 命名 `IspConfig`（原设计稿写作 `IspParams`）。
+> `AntiringConfig` / `CcmConfig` / `BlackLevelConfig` / `AwbConfig` / `WbcConfig` /
+> `DemosaicConfig`，站文件直接持有，config 编辑器按节跳转直达算法）；总 struct
+> 命名 `IspConfig`（原设计稿写作 `IspParams`）。
 > **`resize` 不是 config 键**：尺寸编排是运行期档位上下文（`Tier::Base/Full/Raw`
 > × ppp × `ResizeSpec`），由 UI 层组装，见 23.3.3。
 
-### 23.6.1 两张表：全局 `[isp]` 与预设级 `[raw.demux.isp]`
+### 23.6.1 `[isp]` 全局一张表；`[[raw.demux]]` 只管容器解析
 
-两种参数作用域不同：
+**算法参数只在 `[isp.*]` 全局节，一份**（用户决议 2026-12-02，三轮收敛）：
+Yuv444 / Rgb8 入口算法（锐化 / 降噪 / 白边抑制 / antiring）与 Bayer16 入口算法
+（BLC / AWB / WBC / demosaic）**一视同仁**都是 isp 层标准算法模块，各自独立
+子节。imgview 与 raw 两条链必须用同一份（否则同一张图走两条链锐化程度不同，
+对比视图失效）。
 
-- **全局 `[isp]`**：Yuv444 / Rgb8 入口算法的参数（锐化 / 降噪 / 白边抑制 /
-  antiring）——用户对"图片观感"的偏好，与具体文件无关。imgview 与 raw 两条链
-  **必须用同一份**（否则同一张图走两条链锐化程度不同，对比视图失效）；
-- **预设级 `[raw.demux.isp]`**：Bayer16 入口算法的参数（黑电平 / 白电平 / WB /
-  demosaic 算法）——**传感器物理参数**，不同预设（不同机型 dump）值不同，必须
-  per-preset。同一预设内不同文件通常同机型同光照，不做到 per-file UI 调节。
+**`[[raw.demux]]` 预设不承载任何算法参数**——它只回答"这个文件是什么容器"
+（pixfmt / 宽高 / fps / bit_shift），用于命中预设后交给软解管线。首版设计曾把
+demosaic / BLC / WB 作为 `[raw.demux.isp]` 表内嵌表挂在预设下（理由是"传感器
+物理参数随机型走"），用户否决：预设与算法混在一起职责不清，且 BLC / WB 的真实
+取值来自**标定**（`[isp.blc] black_level` 手填、`[isp.wbc] rgain/bgain` 手填）
+或**逐帧统计**（`[isp.awb]` 灰世界），都不需要按预设切换。
 
 ```toml
 [isp]                                 # 全局算法参数（imgview 与 raw 共享）
 raw_pipe = true                       # RAW dump 总开关（决议 #27）：false = 全部 RAW 回 mpv rawvideo（bayer 伪色直读），
                                       # 用户切换 ISP on/off 对比；true = 命中预设 && soft_decodable && ≤ 上限 → 软解
 raw_max_pixels = 24_000_000           # 软解分辨率上限，超过走 mpv（23.7）
+
+[isp.blc]                             # bayer::black_level 站（黑电平，扣在位深归一前）
+bypass = false                        # true = 不登记（也不算估计）
+black_level = 0                       # 存储原值单位；0 = 不扣（默认），每帧 INFO 报 CFA 四相位 1% 分位估计供推荐；>0 = 全帧统一减
+
+[isp.awb]                             # bayer::awb 站（灰世界统计，只产边车）
+bypass = true                         # 默认关（自动接管型模块显式 opt-in）；false = 逐帧算 rgain/bgain 并接管 WBC
+
+[isp.wbc]                             # bayer::wbc 站（施加 R/B 增益，Q16 定点）
+bypass = false                        # AWB 登记时强制登记（边车要有消费者）
+rgain = 1.0                           # 手动 R 增益（AWB 开时被逐帧值替代）
+bgain = 1.0                           # 手动 B 增益（AWB 开时被逐帧值替代）
+
+[isp.demosaic]                        # bayer::demosaic 站（Bayer16 → Rgb8）
+bypass = false                        # true = build 报错（Bayer16 入口不插值无法出 Rgb8；对照效果切 algo）
+algo = "gradient"                     # "gradient"（默认，ICIP 2010 定点移植）/ "bilinear"（对照）；非法值回退 gradient + WARN
 
 [isp.sharpen]                         # yuv444::sharpen 站（unsharp + 白边抑制）；每站开关都是显式 bypass（决议 #28）
 bypass = false                        # true = 该站不登记进 pipe，直通——逐站关闭单独对比效果
@@ -452,16 +485,16 @@ bypass = true                         # 显式 bypass，不用"单位阵 = 恒�
 matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 offset = [0.0, 0.0, 0.0]
 
-[[raw.demux]]
+[[raw.demux]]                         # 预设 = 容器解析，无算法参数
 match = "*.raw"
 pixfmt = "bayer_auto16le"
 bit_shift = 4
-[raw.demux.isp]                       # 预设级：表内嵌表，每条预设独立（阶段 3）
-black_level = 0                       # bayer::black_level 站（存储原值单位，扣在位深归一前）
-white_level = 4095                    # 位深归一分母；0 = 按 bits 推满量程
-wb = [1.0, 1.0, 1.0]                  # bayer::wb 站：R/G/B 增益（demosaic 前 per-CFA 通道乘）
-demosaic = "bilinear"                 # 占位实现；后续整体替换为外部 CFA 算法（bayer raw → RGB888）
 ```
+
+> **bool 键通用别名（2026-12-02）**：config 中所有 bool 键（`raw_pipe`、各站
+> `bypass`、`dump_*`，以及 `[cache]` / `[player]` / `[image]` /
+> `[ui]` 的 bool）均可写 `true` / `false` 或 `1` / `0`；其它数字与字符串
+>（`2` / `"yes"`）报错。`white_level` 暂未实现（config 不收该键）。
 
 **键名迁移（已完成，2026-12-01）**：原 `[image]` 段 12 个 `image_full_*` 键是
 算法参数而非图片服务参数，已搬到 `[isp]` 子节并去掉前缀。**决策：直接迁移，
@@ -490,15 +523,64 @@ demosaic = "bilinear"                 # 占位实现；后续整体替换为外�
 | `rgb::ccm` | `CcmConfig`（`[isp.ccm]`） | `bypass` | bool | **显式开关**，不用单位阵隐式约定（决议 #28） | true |
 | | | `matrix` / `offset` | f32 3×3 + [f32;3] | 12 参数可配 | 单位阵 / 零偏移 |
 | `rgb::resize` | **无 config** | `ResizeSpec`（factor/cap/max_pixels） | 运行期 | 由 UI 层按 `Tier` × ppp 组装 | —（不进 config） |
-| —（转域 csc/demosaic） | **无 config** | — | — | 按 RAW 类别自动启用：bayer 必过 demosaic，Yuv420/400 必过上采样 CSM；不开放 bypass | — |
+| —（转域 csc） | **无 config** | — | — | 按 RAW 类别自动启用：Yuv420/400 必过上采样；不开放 bypass | — |
 | —（路由） | `IspConfig` 顶层（`[isp]`） | `raw_pipe` | bool | RAW 走软解总开关（决议 #27） | true |
 | | | `raw_max_pixels` | u64 | — | 24M |
+| `bayer::black_level` | `BlackLevelConfig`（`[isp.blc]`） | `bypass` | bool | true = 不登记（也不算估计） | false |
+| | | `black_level` | u32 | 存储原值单位；0 = 不扣（INFO 报估计推荐） | 0 |
+| `bayer::awb` | `AwbConfig`（`[isp.awb]`） | `bypass` | bool | false = 灰世界逐帧接管 WBC（登记则 WBC 强制登记） | **true**（自动接管型显式 opt-in） |
+| `bayer::wbc` | `WbcConfig`（`[isp.wbc]`） | `bypass` | bool | true = 不登记；AWB 登记时忽略本键强制登记 | false |
+| | | `rgain` / `bgain` | f32 / f32 | R / B 增益；AWB 开时被逐帧值替代 | 1.0 / 1.0 |
+| `bayer::demosaic` | `DemosaicConfig`（`[isp.demosaic]`） | `bypass` | bool | true = build 报错（转域必需） | false |
+| | | `algo` | String | "gradient"（默认）/ "bilinear"；非法回退 gradient + WARN（`DemosaicAlgo::parse`） | gradient |
 
-`RawIspParams`（预设级）：`black_level: u32`、`white_level: u32`、`wb: [f32;3]`、
-`demosaic: enum {Bilinear}`（占位；外部 CFA 算法接入后扩变体）。非法值回退
-bilinear + WARN。
+全部子 struct 均 `Hash`（f32 用 `to_bits()`），经 `IspConfig::hash_key()` 汇总参与
+缓存键（23.9）——Bayer 域参数与锐化参数同一口径，任一变更即哈希变。
 
-两组参数均派生 `Hash`（曲线 f32 用 `to_bits()`），参与缓存键（23.9）。
+### 23.6.3 Bayer 域四站：BLC / AWB / WBC / demosaic（2026-12-02 落地）
+
+**问题起点**：640x360 cmodel dump 走完软解 pipe 后仍整体偏绿。用真实数据统计
+CFA 四位置均值 R=788 **G=1108** B=672，demosaic 后 RGB 均值 R=48 G=68 B=41
+——demosaic 只插值不改变通道比例，绿色来自**传感器原始响应 G 显著高于 R/B**
+（量子效率 + CFA 滤色片透射率差异），mpv rawvideo 伪色直读同样偏绿。
+缺的是 Bayer 域两个 ISP 前端站：黑电平扣减、白平衡。
+
+**用户决议（2026-12-02）**：
+1. **BLC 只信手动**——sensor OB 需标定，逐帧估计不可靠（同一份数据估计
+   152~216，而用户预期 ~60：该 dump 无光学黑区，最暗 1% 已是信号）。默认
+   `black_level = 0` **不扣**；每帧 INFO 报全帧 CFA 四相位 1% 分位估计
+   （"BLC 未配置…推荐填入"）供参考，用户按需手填；
+2. **WB 拆两站**：`awb.rs`（灰世界，只算 rgain/bgain 不改像素）+ `wbc.rs`
+   （rgain / bgain 两个参数施加）。**AWB 开时接管 WBC**——用户配的 rgain /
+   bgain 无效，由 AWB 逐帧值替代；AWB 关（默认）用 WBC 手动值；
+3. **config 归属 `[isp.*]`**——BLC / AWB / WBC / demosaic 都是 isp 层标准算法
+   模块（与 `[isp.denoise]` 平级），各自独立 struct；**`[[raw.demux]]` 只管
+   容器解析，不承载算法参数**（三轮递进否决 `[raw.demux.isp]` 表内嵌表设计，
+   见 23.6.1）。
+
+| 站 | 输入 → 输出 | 作用 | 开关（`[isp.*]`） | 产出边车 |
+|---|---|---|---|---|
+| `bayer::black_level` | Bayer16 → Bayer16 | 全帧统一减 `black_level`（saturating，存储原值单位，位深归一前） | `[isp.blc] bypass` / `black_level = 0` 不扣 | `black_level`（施加值）/ `blc_estimate`（1% 分位估计 `[Gr,R,B,Gb]`） |
+| `bayer::awb` | Bayer16 → Bayer16（**不改像素**） | 灰世界：R / G(Gr+Gb) / B 三通道均值 → `[g/r, 1, g/b]` | `[isp.awb] bypass`（默认 true） | `awb_gains`（f32 三元） |
+| `bayer::wbc` | Bayer16 → Bayer16 | R 位 × rgain、B 位 × bgain、G 位不动；Q16 定点 `(v×k)>>16`，clamp 到 bits 满量程 | `[isp.wbc] bypass`（AWB 登记时强制登记） | `wb_gains`（Q16 三元） |
+| `bayer::demosaic` | Bayer16 → Rgb8 | 插值 + 位深归一一体（HA 色差 + 四方向梯度加权） | `[isp.demosaic] bypass`（true → build Err）/ `algo` | — |
+
+**估计为何取 1% 分位而非 min**：min 受单像素坏点支配（一个 0 就把估计拉到底）；
+5% 又会把真实暗部细节算进底噪。直方图桶数 = `1 << min(bits, 14)`，O(n) 两趟
+无浮点。**为何不再自动施加**：首版曾做"自动扣 + 护栏（≤ 中位数 25%）"，
+在平坦场（灰卡/纯色背景）上 1% 分位 = 全帧亮度，护栏只能缓解不能根治；
+且真实 dump 上估计值与标定值差一个量级——估计本身就是不可信的，不应作用像素。
+
+**AWB 接管而非相乘**：首版设计"final = manual × auto"——用户填了标定值再开
+AWB 会双重校正。改为二选一：AWB 开就是 AWB 的值，关就是手动值，语义唯一。
+灰世界在大面积单色主体（草地/肤色特写）会偏，INFO 日志报出本帧增益，用户
+据此切手动填固定值。逐帧独立统计（与相机逐帧 AWB 一致；帧间光照突变时各帧
+各自中性）。
+
+**顺序约束**：black_level → awb → wbc → demosaic——AWB 的灰世界统计必须在扣完
+OB 的数据上算，否则底噪被当成"灰色"拉低增益。四站 build 期 `bypass` 过滤
+（AWB 登记则 WBC 强制登记——边车要有消费者）；demosaic `bypass = true` 时
+`build_pipe` 返回 Err（Bayer16 入口不插值无法出 Rgb8）。
 
 ## 23.7 路由：什么时候绕开 mpv
 
@@ -542,8 +624,12 @@ RAW 类别自动启用（bayer 必过 demosaic，Yuv420/400 必过上采样）�
 **逐帧翻页浏览**（N 帧 = N 张图片），不是视频。阈值以上的文件继续走 mpv。
 
 **软解失败回退**：与图片纹理解码失败回退 mpv 同款（`img_fallback` 机制，
-[§13.4](13_渲染架构迁移.md)）——软解 Err 落 `ImgEvent::Failed` → UI 回退 mpv
-rawvideo 路径，两侧互为兜底。
+[§13.4](13_渲染架构迁移.md)）——软解 Err 落 `ImgEvent::Failed` → UI 把该 key
+记入 `img_fallback`（后续 `raw_soft_route_of` 查到即回 None，不再反复尝试）→
+清空 raw 序列表 → 重新走 `play()`：此时路由判定不命中，自然落到 mpv rawvideo
+分支（预设 opts / auto_bayer / bit_shift 流层全部复用，无需第二条装载路径）。
+两侧互为兜底；回退瞬间"路由即模态"判定随 `img_fallback` 翻转为视频类，
+标签页与显隐判据在下一次 `rebuild_view` 时跟随。
 
 **模态归属：路由即模态**（用户决议 2026-12-01）：走软解的 raw **整个归入图片
 域，不留在视频栏**。现状 raw dump 命中预设被 `is_video_ext` 归视频类（视频
@@ -578,12 +664,12 @@ sequenceDiagram
     participant D as isp worker（imgdec 线程）
     participant U as UI poll()
 
-    P->>P: raw_demux_opts → RawLoad → raw_frame_info（含 ISP 参数）
+    P->>P: raw_demux_opts → RawLoad → raw_frame_info（容器参数；算法参数走全局 [isp]）
     P->>I: request(key, ImageSource::Raw(Arc<RawSeqInfo>), …)
-    I->>Q: submit(IoJob Decode)  read_frame_bytes → PixelData
-    Q-->>I: RawMsg::Plane{key, idx, px}
-    I->>D: spawn "imgdec" → build_pipe(entry, Rgb8, params).run(px) → Decoded::Static
-    D-->>U: ImgMsg::Ready → tex-lru 上传 → 换画
+    I->>Q: submit(IoJob)  read_frame_bytes（Decode 类；邻帧 Prefetch 类）
+    Q-->>I: RawMsg::Buffer{key, frame, px}
+    I->>D: spawn "rawcvt" → build_pipe(entry, Rgb8, params).run(px) → Rgb8 + Histogram
+    D-->>U: ImgMsg::RawReady → raw_lru 上传 → 换画
 ```
 
 - `ImageSource` 增加变体 `Raw(Arc<RawSeqInfo>)`：携带帧参数（w/h/pixfmt/bits/
@@ -597,15 +683,19 @@ sequenceDiagram
   翻页同构的 ±1 帧预取链；产物按帧索引进 tex-lru（决议 #5），来回翻帧即命中
   缓存。分栏对比视图那边维持自己的 `compare_request_raw_frames` 路径不动；
 - **缓存键**：`(archive_id, entry_idx)` 不再够用——同一文件不同帧、不同 ISP
-  参数是不同产物。推荐 ImageService 内部二级表 `HashMap<ImgKey, RawSeqState>`
+  参数是不同产物。ImageService 内部二级表 `HashMap<ImgKey, RawSeqState>`
   按帧索引（对现有 LRU 代码扰动小，优于扩 ImgKey 元组）。RawSeqState 持有游标、
-  `resolved` CFA 排列缓存、per-seq 的 frames 表（吸收现有 `RawFrameService.frames`）；
-- **LRU 容量语义**：raw 帧纹理进 tex-lru 后与图片共享 `image_cache_count`，
-  24MP RGBA = 96MB 显存/张，默认容量下可接受；**raw 帧不进 full-slot**（没有
-  "原图"可升级，`is_static` 对 raw 返回 false），也不进 orig-lru；
-- **RawFrameService 去向**：其"读源 + 探测 + 状态机"部分被 ImageService 的 Raw
-  变体吸收；`HistService`（单图 Ctrl+H 直方图软解）保留——它服务的是 mpv 路径
-  下的直方图需求，软解路径的直方图随 `Decoded` 一起产出。两者共用
+  `resolved` CFA 排列缓存、per-seq 的 frames 表；
+- **LRU 容量语义**：raw 帧纹理**共享 `image_cache_count` 配额但走独立的
+  `raw_lru` 队列**（全局帧数上限，跨序列统一计），不扩 ImgKey 元组、对图片
+  tex-lru 零扰动；24MP RGBA = 96MB 显存/张，默认容量下可接受；**raw 帧不进
+  full-slot**（没有"原图"可升级，`is_static` 对 raw 返回 false），也不进
+  orig-lru；逐出时保护各序列当前显示帧；切换到 mpv 路径时序列表整体清空
+  （`retain_raw_seqs(&[])`），对比模式同理防止跨模态泄漏；
+- **RawFrameService 去向（落地修正）**：设计稿写"被 ImageService 的 Raw 变体
+  吸收"，实际**保留**服务对比模式（`compare_request_raw_frames` 路径不动，见
+  23.5.2 "两个消费者"），只加 `isp_hash` 入幂等守卫与帧陈旧判定；
+  `HistService` 同样保留——它服务 mpv 路径下的直方图需求。三者共用
   `read_frame_bytes` 与 `build_pipe(...).run(...)`。
 
 **per-file contrast 与 ISP 参数的关系**：现有 `contrast_map`（W/S 键）是 RGB 域
@@ -669,14 +759,16 @@ sequenceDiagram
 所有影响像素的参数都必须进缓存键，否则调参后看到的是旧纹理：
 
 ```rust
-#[derive(Hash, PartialEq, Eq, Clone, Copy)]
-pub(crate) struct IspHash(u64);
-// 参与：IspParams 全字段 + RawIspParams 全字段 + contrast + CFA 排列名 + frame_idx
+// 参与：IspConfig.hash_key()（全字段：锐化 / 降噪 / CCM + Bayer 域 blc / awb / wbc / demosaic，f32 to_bits）
+//      + contrast + frame_idx；CFA 排列（auto 探测结果）随序列缓存，不进哈希：
+fn raw_hash(&self, _info: &RawFrameInfo) -> u64 { self.isp.hash_key() }   // ImageService 方法
+// RawFrameTex / RawPend 各持 isp_hash: u64；帧陈旧判定三要素 = 帧号 + contrast + isp_hash
 ```
 
-组装点唯一：imgview `request()` 入口按 `(IspParams, RawIspParams, contrast, layout, idx)`
-计算一次。对比视图 `compare_request_raw_frames` 的 `wants` 元组加入 `IspHash`，
-幂等守卫含哈希——参数变化即重解。
+组装点唯一：imgview `raw_hash()` 入口按当前 `IspConfig` 计算一次（Bayer 域参数
+2026-12-02 起归 `[isp.*]` 全局节，哈希单源；首版"全局 ∘ 预设级 `RawFrameInfo::
+isp_hash()`"两段合成随 `[raw.demux.isp]` 删除）。对比视图 `RawFrameService`
+的 `RawPend` 同样持 `isp_hash`，幂等守卫含哈希——参数变化即重解。
 
 ## 23.10 性能预算
 
@@ -685,7 +777,7 @@ pub(crate) struct IspHash(u64);
 | 站 | 估算 | 说明 |
 |---|---|---|
 | 读源 | 介质决定 | 48MB；走 iosched Decode 类（现有） |
-| bayer::black_level + wb | ~15ms | O(n) u16 乘减 |
+| bayer::black_level + awb + wbc | ~20ms | 1% 分位直方图 + 三通道均值 + Q16 乘，各 O(n) |
 | bayer::demosaic (bilinear) | ~110-210ms | 含位深归一 O(n) ~10ms；每像素 2 个插值通道 × ~12 邻点 f32；按相位分 4 趟行处理可 SIMD 化到 ~40ms，本期不做 |
 | csc::rgb8→yuv444 + 逆 | ~30ms | 两次 O(n) 整数矩阵（无损定点版比浮点版略贵） |
 | yuv444::denoise (guided) | ~30ms | 现有 imgview 2K 图实测 ~50ms 含锐化 |
@@ -738,8 +830,7 @@ amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）
   contrast LUT 经 `Frame::contrast_lut` 注入 pipe 末端 contrast 站；
   `shift_u16_le` 与五个旧转换器删除（mpv 路径的 `stream_cb::ShiftReader`
   独立保留）；
-- ✅ `RawIspParams { demosaic: DemosaicAlgo }` + `Frame::raw_isp` 注入；
-  `RawFrameService` / `HistService` 持有 `IspConfig`（`with_isp` / `set_isp`，
+- ✅ `RawFrameService` / `HistService` 持有 `IspConfig`（`with_isp` / `set_isp`，
   与 imgview 同一份参数——决议 #14），UI 热重载同步三处；
 - ✅ `build_pipe` 四入口（Bayer16 → demosaic → Rgb8 汇合；Yuv420/Yuv400 →
   上采样 → Yuv444 直进 denoise，省一次正 CSC）；结构站恒登记、增强站按
@@ -754,23 +845,95 @@ amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）
 **落地偏差记录**：①demosaic 内核阶段 1 直接落地（原计划 bilinear 占位 +
 阶段 3 替换），因用户同步提供了 C 复刻与论文；②式 (9) prb 滤波器未实现
 （对角双线性替代，见 23.5.2）；③24MP gradient 经积分图 + 分段查表优化
-至 ≈ 0.9s，进入 §23.10 红线（首版 17.5s）；④`RawIspParams` 的 config
-接线（`[[raw.demux]]` 内嵌 `[raw.demux.isp]`）留阶段 3，当前 rawdec 用
-默认值（gradient）。
+至 ≈ 0.9s，进入 §23.10 红线（首版 17.5s）；④demosaic 算法选择的 config
+接线留阶段 3，当前 rawdec 用默认值（gradient）——阶段 3 ① 落地为
+`[isp.demosaic] algo`（非首版设计的预设级，见 23.6.1）。
 
-### 阶段 2：路由切换 + 软解进 ImageService
+### 阶段 2：路由切换 + 软解进 ImageService —— **已完成（2026-12-02）**
 
-- `ImageSource::Raw` + `RawSeqState` + 帧游标驱动 + `IspHash` 入键；
-- `play()` 路由加 `isp.raw_pipe && ≤ raw_max_pixels` 判定（决议 #27）；软解失败回退 mpv；
-- 对比视图 `wants` 元组加 `IspHash`；
-- 单测：路由判定矩阵（三入口 × 开关组合 × 阈值边界）、缓存键哈希敏感度
-  （任一参数变更 → 哈希变）、帧游标步进 + 预取链。
+- ✅ `ImageSource::Raw(Arc<RawSeqInfo>)` + `RawSeqState`（游标 / resolved /
+  per-seq frames 表）+ 帧游标驱动（`raw_step` 钳制 `0..frame_count-1`）+
+  `isp_hash` 入幂等守卫与陈旧判定（23.9）；请求 `[cursor-1, cursor, cursor+1]`，
+  当前帧 Decode 类、邻帧 Prefetch 类；读段经 iosched，poll 时 spawn `rawcvt`
+  worker（`convert_frame`：pipe + contrast + 直方图同源）；raw 帧进独立
+  `raw_lru`（全局帧数 ≤ `image_cache_count`，保护当前显示帧）；
+- ✅ `play()` 路由：`raw_soft_route_of()` 为**路由即模态的唯一真源**（预设
+  命中 + `raw_pipe` + `soft_decodable` + ≤ `raw_max_pixels` + 不在
+  `img_fallback`），`rebuild_view` / `play_adjacent` / `playing_is_image` /
+  `prefetch_images` / `tex_image_key` 全部查它，不再各自判 `is_video_ext`；
+  软解失败 → `img_fallback` 记负缓存 + `retain_raw_seqs(&[])` + `play()`
+  重路由到 mpv（复用既有 rawvideo 装载含 auto_bayer 探测）；走 mpv 前清空
+  序列表（模态不残留）；
+- ✅ 对比视图：`RawFrameService` 的 `RawPend` 加 `isp_hash`，幂等守卫三要素；
+- ✅ 统一键位模型（23.8.1）：单图态 ←/→ = `raw_frame_step`（多帧 raw 才消费，
+  否则失效不翻文件）、PgUp/PgDn 翻文件、Space 幻灯片对多帧 raw 逐帧；对比
+  模式含多帧 raw 栏时 Space 翻帧；帧角标 "帧 N/M"；
+- ✅ 单测：`raw_soft_route_路由矩阵`（三入口 × 开关 × 阈值边界 24M 恰放行 /
+  24M+1 像素回 mpv）、`rawseq_哈希敏感度`（全局 / 预设 / contrast 任一变更
+  → 重解）、`rawseq_游标与预取链`、`rawseq_容量逐出与失效`、
+  `rawseq_失败事件`（游标帧报 Failed / 预取帧静默）、端到端
+  `raw_soft_route_is_modal`（目录模式 nv12 三帧 + jpg：默认归图片页 → play
+  走软解 → 帧步进 → 关 `raw_pipe` 归视频页）。
 
-### 阶段 3（按需）：Bayer 域参数 + 外部 CFA 算法接入
+**落地偏差记录（相对设计稿）**：①`RawFrameService` **保留**服务对比模式而非
+被吸收（只加 `isp_hash`），见 23.8；②读与算合为一个 `rawcvt` worker（读段
+仍是 iosched `IoJob`），而非"读线程出 PixelData → 再 spawn imgdec"两跳；
+③raw 帧走独立 `raw_lru` 队列而非直接进图片 tex-lru（配额共享、代码零扰动）；
+④`IspHash` newtype 未引入，直接用 `u64` 两段哈希；⑤soft-decode 失败回退
+走 `play()` **重路由**而非直接 `load_path`——mpv raw 装载（预设 opts /
+auto_bayer / bit_shift 流层）本就分散在 `play()` 内，重路由零重复代码；
+⑥`refresh_contrast` 对 raw 走"重发请求"而非 native 重建（contrast 在 worker
+内进 pipe，直方图同源）。
 
-- `RawIspParams` 预设级配置 + config 模板；
-- 用户提供的 demosaic（输入 bayer raw、输出 RGB888）替换 bilinear 占位站；
-- 到此阶段看 encode 引擎是否需要"软解后编码"（第三个消费者，pipe 复用）。
+### 阶段 3（按需）：Bayer 域参数 + 外部 CFA 算法接入 —— ①④⑤⑥ 已完成，② 被 1 取代，③ 未做
+
+- ✅ ① demosaic 算法选择配置（2026-12-02）：`[isp.demosaic] algo`（小写名，
+  非法回退 gradient + `IspConfig::validate` 加载期 WARN，不让整份 config
+  失败）。**首版落地为 `[[raw.demux]]` 内嵌 `[raw.demux.isp]` 预设级表
+  （`RawIspParams`），同日被 ⑥ 否决并整体删除**——预设只管容器解析；
+- ⏭ ② "用户提供的 demosaic 替换 bilinear 占位"——阶段 1 已直接落地梯度
+  导向内核（23.5.2），不再有占位站需要替换；外部 CFA 算法若日后接入仍是
+  `DemosaicAlgo` 新变体 + `build_pipe` 登记一行；
+- ⏳ ③ encode 引擎"软解后编码"接入（第三个消费者，pipe 复用）——按需未做；
+- ✅ ④ Bayer 域三站 BLC / AWB / WBC（2026-12-02，设计见 23.6.3）：拓扑
+  `Bayer16 → black_level → awb → wbc → demosaic`，四站 build 期 `bypass`
+  过滤（AWB 登记则 WBC 强制登记；demosaic bypass → build Err）；`Frame`
+  新增边车 `black_level` / `blc_estimate` / `awb_gains` / `wb_gains`。单测：
+  `estimate_ob_四相位分位数`、`black_level_默认不扣` / `手动扣减` /
+  `bypass不登记`、`gray_world_四排列同增益`、`awb_站开关`、`wbc_awb接管` /
+  `手动与直通` / `钳满量程` / `bypass与awb依赖`、端到端
+  `run_bayer_黑电平与白平衡链路`（默认偏绿 + 估计推荐 / AWB 接管中性 /
+  手动 BLC+WBC 中性）。真实 640x360 cmodel dump 验证：AWB 后 RGB 均值
+  R=53 G=54 B=52（中性）；
+- ✅ ⑤ **pipe 日志口径**（用户决议 2026-12-02）：`Pipe::run` 每次运行 INFO
+  一行报全站去留——登记站序 `→` 连接、`｜ run 期 skip [...]`、`｜ bypass [...]`
+  （build 期被过滤的站名进 `Pipe::bypassed`）；每个登记站执行完 INFO 一行
+  耗时 + 边车摘录（BLC 估计 / AWB 增益 / WBC 增益 / demosaic 算法）；合计
+  一行。站内细节 DEBUG。各站原有分散的 debug 耗时日志删除，统一口径。
+- ✅ ⑥ **config 归属修正：删 `RawIspParams` / `[raw.demux.isp]`，demosaic 迁
+  `[isp.demosaic]`**（2026-12-02，用户三轮递进否决首版设计）：
+  `IspConfig` 新增 `demosaic: DemosaicConfig` / `blc: BlackLevelConfig` /
+  `awb: AwbConfig` / `wbc: WbcConfig` 四子节，各自 struct 定义在站文件
+  （与 `DenoiseConfig` 平级）；`RawDemux.isp` / `RawLoad.raw_isp` /
+  `RawFrameInfo.raw_isp` / `RawFrameInfo::isp_hash()` / `Frame::raw_isp` 全部
+  删除；imgview `raw_hash()` 单源 = `IspConfig::hash_key()`；模板 `[raw.demux.isp]`
+  段删除、`[isp.blc]` / `[isp.awb]` / `[isp.wbc]` / `[isp.demosaic]` 四节加
+  入 `[isp]` 块（按管线序排在 sharpen 前）。单测：`isp_bayer_sections_parse`
+  （四节解析 / 非法 algo 回退 + validate WARN / 大小写不敏感 / 往返）、
+  `demosaic_解析与bayer哈希`（四站字段进哈希）、`hash_key_参数敏感` 加
+  demosaic、`rawseq_哈希敏感度` ③ 改 `set_isp` 改 demosaic 验证重发、
+  `bool_alias_0_1` 加四站。`cargo test` 333 passed / 0 failed。
+
+**bool 键 0/1 别名（随 ① 落地）**：config 全部 bool 键（`[cache]` /
+`[player]` / `[image]` / `[ui]` / `[isp]` 各站含 blc / awb / wbc / demosaic）统一经
+`config::de_bool` 反序列化：接受 `true` / `false` / `0` / `1` / `"0"` / `"1"`，
+其它数字与字符串报错（不学 TOML 的 `yes/no`——§7 格式选型明文规避的裸标量陷阱）。
+
+### 阶段 1 偏差追记
+
+阶段 1 偏差 ④ "demosaic 算法选择的 config 接线留阶段 3" 已由阶段 3 ① 关闭
+（落地形态经 ⑥ 修正为 `[isp.demosaic]`）。
+"WB / black_level 按用户决议本阶段不做" 已由阶段 3 ④ 关闭。
 
 ## 23.12 备选方案与否决理由
 
@@ -796,8 +959,8 @@ amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）
 | 4 | `[isp]` 键名迁移 | 直接迁移，**不保留 alias**（23.6.1） |
 | 6 | 算法层不按域分、按输入格式分，pipe 任意进任意出 | 采纳（23.3 全节重写） |
 | 13 | 非对比单栏 raw 软解的交互模型 | **多帧图片模型**（用户修正："一栏的对比模式"只是比喻，**不真复用对比模式代码路径**）：rawdump 的 N 帧视为 N 张独立图片，不当视频——无播放时钟、无跳帧/降帧；方向键 = 图片翻页（±1 帧预取同构），帧产物进 tex-lru（23.8） |
-| 14 | 分栏对比与单栏是否同一算法路径 | 是：两个消费入口共用同一 pipe、同一份 `IspParams` / `RawIspParams`（23.5.2） |
-| 15 | demosaic 实现来源 | **占位**：bilinear 先行，站签名 `Bayer16 → Rgb8`（插值 + 位深归一一体）；后续整体替换为用户提供的 CFA 算法（输入 bayer raw、输出 RGB888），pipe 其余零改动；Malvar 不再预留（23.3.3 / 23.5.2） |
+| 14 | 分栏对比与单栏是否同一算法路径 | 是：两个消费入口共用同一 pipe、同一份 `IspConfig`（23.5.2） |
+| 15 | demosaic 实现来源 | **占位**：bilinear 先行，站签名 `Bayer16 → Rgb8`（插值 + 位深归一一体）；后续整体替换为用户提供的 CFA 算法（输入 bayer raw、输出 RGB888），pipe 其余零改动；Malvar 不再预留（23.3.3 / 23.5.2）。**实施追记**：阶段 1 用户同步提供 C 复刻与论文，梯度导向内核直接落地为默认、bilinear 转为对照（不再有"占位替换"步骤）；算法选择经 `[isp.demosaic] algo` 配置（阶段 3 ①，形态经 #32 修正） |
 | 16 | isp 层文件粒度 | **每个算法一个 rs 文件**：按输入格式分目录，目录内一文件 = 一个 Stage 实现，站名即文件名（23.2） |
 | 17 | 单栏态 UI 层与快捷键 | **统一交互模型**（单图态与对比模式同规则）：←/→ = 帧步进（**单帧/无帧失效，不再翻文件**）；PgUp/PgDn = 翻文件/组（所有模态）；Space = 自动播放当前上下文最细的活跃序列（单图多帧 raw 逐帧、对比含多帧 raw 栏翻帧、纯静态组滑动；混合会话推进共享游标、单帧栏钳 0 静止）。已标注两处全局行为变化（23.8.1） |
 | 18 | 走软解的 raw 的模态归属 | **路由即模态**：软解 raw 整个归入图片域（标签页 / `play_adjacent` 序列 / 显隐判据），不留在视频栏；底层 `is_video_ext` 不动，UI 分类层升级 routing-aware；归类随 config 动态变（加载时重算）；软解失败回退 mpv 时模态切回视频态（23.7） |
@@ -810,8 +973,14 @@ amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）
 | 25 | 每算法 config 组织（阶段 0 实施决议） | **每算法一个子节 + 独立 struct**（`[isp.sharpen]` → `SharpenConfig` 等，站文件持有）；总 struct `IspConfig`；`SharpenCfg` → `IspConfig` 而非 `IspParams`（23.6） |
 | 26 | `resize` 是否为 config 键（阶段 0 实施决议） | **不是**：尺寸编排属 UI 层职责（两次放大 = `Tier::Base` ×ppp / `Tier::Full` ×ppp×3），运行期以 `ResizeSpec` 注入 `Frame`，不受 config 开关控制；`ResizeConfig` 删除，`IspConfig::OFF` 下 Base/Full 仍登记 resize（仅 Raw 档 pipe 为空）（23.3.3 / 23.6.2） |
 | 27 | RAW 软解路由判据（2026-12-01 讨论） | **显式总开关 `[isp] raw_pipe`**（默认 true）：`命中预设 && soft_decodable && raw_pipe && ≤ raw_max_pixels` → 软解。否决 `pipe.is_empty()` 判据——站数对 Yuv420/400 入口不精确（结构 CSC 站恒非 bypass）；用户要的是"RAW 图切换 ISP on/off 对比"总闸，显式开关语义最直白：true = 走 ISP 管线（增强全 bypass 时仍过转域 CSC，O(n) 极小），false = 全部回 mpv 现状（bayer 伪色直读）（23.7） |
-| 28 | 站开关语义统一（2026-12-01 讨论） | **全部用 `bypass`**（true = 不登记直通），弃用 `enable`（语义双关：enable=false 与 bypass=true 混用易错极性）；**CCM 显式 `bypass`**，弃用"单位阵 = 恒等即跳过"的隐式 trick——矩阵内容与登记与否正交，默认 bypass=true 不参与管线；**转域站（csc / demosaic）无 config、不开放 bypass**，按 RAW 类别自动启用（bayer 必过 demosaic，Yuv420/400 必过上采样）（23.6.1 / 23.6.2） |
+| 28 | 站开关语义统一（2026-12-01 讨论） | **全部用 `bypass`**（true = 不登记直通），弃用 `enable`（语义双关：enable=false 与 bypass=true 混用易错极性）；**CCM 显式 `bypass`**，弃用"单位阵 = 恒等即跳过"的隐式 trick——矩阵内容与登记与否正交，默认 bypass=true 不参与管线；**转域站 csc 无 config、不开放 bypass**，按 RAW 类别自动启用（Yuv420/400 必过上采样）。**实施修正（#32）**：demosaic 转为标准 `[isp.demosaic]` 模块带 `bypass` 键，但 `bypass = true` 时 `build_pipe` 返回 Err——Bayer16 入口不插值无法出 Rgb8，键存在只为与其余站同构、不允许真正跳过（23.6.1 / 23.6.2） |
+| 29 | 黑电平是否自动估计并施加（2026-12-02 讨论） | **只信手动，估计仅推荐**：sensor OB 需标定，逐帧估计不可靠（真实 dump 估计 152~216 vs 预期 ~60）。`black_level = 0` 默认不扣，每帧 INFO 报 CFA 四相位 1% 分位估计供用户手填。首版"自动扣 + 中位数 25% 护栏"否决——平坦场上估计 = 全帧亮度，护栏只能缓解不能根治（23.6.3） |
+| 30 | 白平衡站形态（2026-12-02 讨论） | **拆两站 awb / wbc，AWB 开时接管而非相乘**：`awb.rs` 灰世界只算 rgain/bgain 产边车、`wbc.rs` 施加 `rgain` / `bgain`；`[isp.awb] bypass = false` 时用户配的手动增益无效，由 AWB 逐帧值替代。否决首版"final = manual × auto"——用户填了标定值再开 AWB 会双重校正（23.6.3） |
+| 31 | pipe 日志口径（2026-12-02 讨论） | **INFO 报每站去留与耗时，DEBUG 报站内细节**：`Pipe::run` 每次运行一行 INFO（登记站序 / run 期 skip / build 期 bypass），每站执行完一行 INFO 耗时 + 边车摘录，合计一行；各站分散的 debug 耗时日志删除统一口径（23.11 阶段 3 ⑤） |
+| 32 | Bayer 域算法参数的 config 归属（2026-12-02 讨论，三轮递进） | **全部归 `[isp.*]` 全局节，`[[raw.demux]]` 只管容器解析**：demosaic / BLC / AWB / WBC 与 denoise / sharpen 平级，各自独立 struct 定义在站文件。否决首版 `[raw.demux.isp]` 表内嵌表（预设级 `RawIspParams`）——用户："raw demux 不是只是用来判断预设的吗？raw.demux 和 ISP 算法不要混在一起"。否决理由：①职责混淆（容器解析 vs 算法参数）；②BLC / WB 真实取值来自标定（手填）或逐帧统计（AWB），不需要按预设切换；③每算法独立 struct 才能让 config 编辑器按节直达站文件（#25 同款）。随删 `RawIspParams` / `RawLoad.raw_isp` / `RawFrameInfo.raw_isp` / `Frame::raw_isp` / `isp_hash()`，缓存键哈希单源 `IspConfig::hash_key()`（23.6.1 / 23.11 阶段 3 ⑥） |
 
 ### 待决策
 
-无——2026-12-01 讨论全部定案，文档定稿。实施按 23.11 四阶段推进。
+无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#32。
+实施按 23.11 四阶段推进，阶段 0~2 与阶段 3 ①④⑤⑥ 已全部落地，剩余仅
+阶段 3 ③ encode 接入按需启动。

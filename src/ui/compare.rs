@@ -313,6 +313,9 @@ pub(super) fn webp_animated(source: &ImageSource) -> bool {
     match source {
         ImageSource::Stream(vfs, e) => vfs.open_entry(e).ok().and_then(sniff).unwrap_or(false),
         ImageSource::File(p) => std::fs::File::open(p).ok().and_then(sniff).unwrap_or(false),
+        // raw 序列只进单图态 ImageService，对比模式 raw 走 RawFrameService
+        // 自己的 Stream/File 源——此处不可达
+        ImageSource::Raw(_) => false,
     }
 }
 
@@ -324,6 +327,7 @@ pub(super) fn source_ready(source: &ImageSource, size: u64) -> bool {
     match source {
         ImageSource::Stream(..) => true,
         ImageSource::File(d) => std::fs::metadata(d).is_ok_and(|m| m.len() == size),
+        ImageSource::Raw(..) => true,
     }
 }
 
@@ -794,7 +798,7 @@ impl App {
             if !self.img.has(key) && !self.img.is_pending(key) {
                 let ready = match &source {
                     ImageSource::File(_) => source_ready(&source, size),
-                    ImageSource::Stream(..) => true,
+                    ImageSource::Stream(..) | ImageSource::Raw(..) => true,
                 };
                 if ready {
                     self.img
@@ -901,7 +905,7 @@ impl App {
                     }
                     // 非流式：解码在途或解压会话已排期（pending 表含该条）
                     // 才值得等；会话不覆盖时挂起只会卡死翻页
-                    ImageSource::File(..) => {
+                    ImageSource::File(..) | ImageSource::Raw(..) => {
                         self.img.is_pending(pane.key)
                             || self
                                 .extract
@@ -1024,7 +1028,7 @@ impl App {
     /// 当前状态。不在对比态时静默返回（控制栏按钮只在对比态显示，快捷键
     /// 非对比态走不到这里）
     pub(super) fn compare_toggle_autoplay(&mut self, ctx: &egui::Context) {
-        let (on, secs) = {
+        let (on, secs, per_frame) = {
             let now = ctx.input(|i| i.time);
             let Some(s) = self.compare.as_mut() else {
                 return;
@@ -1032,10 +1036,12 @@ impl App {
             s.autoplay = !s.autoplay;
             s.autoplay_anchor = now;
             s.autoplay_idx = s.panes.first().map(|p| p.idx);
-            (s.autoplay, self.cfg.ui.slideshow_secs)
+            (s.autoplay, self.cfg.ui.slideshow_secs, s.has_multi_frame_raw())
         };
         tracing::info!("对比自动翻页: {on}");
-        self.set_notice(if on {
+        self.set_notice(if on && per_frame {
+            format!("对比自动翻帧：开（间隔 {secs:.1}s，空格停止；←/→ 手动翻帧）")
+        } else if on {
             format!("对比自动翻页：开（间隔 {secs:.1}s，空格停止）")
         } else {
             "对比自动翻页：关".to_owned()
@@ -1071,7 +1077,17 @@ impl App {
             // 重试；滑动实际完成（含闸门挂起后补滑）由上面的 idx 变化
             // 检测再次重置，计时从窗口落地重新起算。借用块已结束，这里
             // 可直接借整个 self 调 compare_slide
+            // **统一键位模型**（§23.8.1）：会话含多帧 raw 栏 → Space 自动
+            // **翻帧**（共享帧游标 +1，各栏按自己 frame_count 钳制，末帧
+            // 停住）；纯静态会话 → 整组前滑 1（现状）
             self.compare.as_mut().unwrap().autoplay_anchor = now;
+            if self.compare.as_ref().is_some_and(|s| s.has_multi_frame_raw()) {
+                if let Some(s) = &mut self.compare {
+                    let max = s.raw_max_frames();
+                    s.cursor = (s.cursor + 1).min(max.saturating_sub(1));
+                }
+                return;
+            }
             self.compare_slide(1);
         }
     }

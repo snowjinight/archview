@@ -35,7 +35,6 @@ impl Stage for Guided {
         cfg.denoise.bypass || cfg.denoise.algo() != DenoiseAlgo::Guided
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
-        let t = std::time::Instant::now();
         let mut yuv = match frame.take_px() {
             PixelData::Yuv444(y) => y,
             other => return Err(format!("denoise[guided] 站输入须 Yuv444，实得 {:?}", other.format())),
@@ -45,7 +44,6 @@ impl Stage for Guided {
         let out = guided_denoise(&luma, w, h, cfg.denoise.guided_strength, cfg.denoise.guided_radius);
         yuv.set_luma8(&out);
         frame.px = PixelData::Yuv444(yuv);
-        tracing::debug!("降噪[导向]耗时: {}ms", t.elapsed().as_millis());
         Ok(())
     }
 }

@@ -2117,14 +2117,35 @@ impl App {
         }
         let probe = self.probe.clone().filter(|p| p.key == key);
         if let Some(p) = probe {
-            self.paint_probe(ui, video, rect, &p, p.key, &PaneKind::Image);
+            // raw 软解序列：探针走 rawdec 读源取**存储原值**（与对比模式 raw
+            // 栏同一链路：Alt+点击 → request_probe → poll → RawProbe 读数），
+            // 不走 orig-lru（raw 无"原图"纹理）；帧号 = 当前游标
+            let raw_kind = self.img.raw_seq(key).map(|seq| PaneKind::Raw(seq.info.clone()));
+            if let Some(PaneKind::Raw(info)) = &raw_kind {
+                let (seq, info) = (self.img.raw_seq(key).unwrap(), info.clone());
+                let idx = self.img.raw_cursor(key).map(|c| c.0).unwrap_or(0);
+                self.rawdec.request_probe(key, &seq.source, &info, idx, p.uv);
+                self.paint_probe(ui, video, rect, &p, p.key, &PaneKind::Raw(info));
+            } else {
+                self.paint_probe(ui, video, rect, &p, p.key, &PaneKind::Image);
+            }
         }
         // ---- 模式指示徽标（媒体区右下角）：缩放态常驻倍率百分比（100% =
         // 纹素:物理像素 1:1 基准，故乘 ppp）；落回适应窗口闪现"适应窗口"
         // 约 1s（提示"再滚=翻页"）；fit 阅读态无徽标。闪现期内驱动重绘，
-        // 到期徽标才消失
+        // 到期徽标才消失。
+        // 多帧 raw 帧位置"帧 3/12"（§23.8.1，与对比模式帧徽标同心智）拼在
+        // 同一徽标前段——单帧 raw / 普通图片不显示
+        let frame_tag = self
+            .img
+            .raw_cursor(key)
+            .filter(|(_, n)| *n > 1)
+            .map(|(cur, n)| format!("帧 {}/{}  ", cur + 1, n))
+            .unwrap_or_default();
         if let Some(z) = self.img_view.zoom {
-            self.paint_badge(ui, video, &format!("{}%", (z * ppp * 100.0).round()));
+            self.paint_badge(ui, video, &format!("{frame_tag}{}%", (z * ppp * 100.0).round()));
+        } else if !frame_tag.is_empty() {
+            self.paint_badge(ui, video, frame_tag.trim_end());
         } else if let Some(t) = self.img_fit_flash {
             if t.elapsed() < std::time::Duration::from_secs(1) {
                 self.paint_badge(ui, video, "适应窗口");

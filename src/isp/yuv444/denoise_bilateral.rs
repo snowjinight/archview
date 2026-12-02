@@ -27,7 +27,6 @@ impl Stage for Bilateral {
         cfg.denoise.bypass || cfg.denoise.algo() != DenoiseAlgo::Bilateral
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
-        let t = std::time::Instant::now();
         let mut yuv = match frame.take_px() {
             PixelData::Yuv444(y) => y,
             other => return Err(format!("denoise[bilateral] 站输入须 Yuv444，实得 {:?}", other.format())),
@@ -37,7 +36,6 @@ impl Stage for Bilateral {
         let out = bilateral_3x3(&luma, w, h, cfg.denoise.bilateral_strength.clamp(0.1, 100.0));
         yuv.set_luma8(&out);
         frame.px = PixelData::Yuv444(yuv);
-        tracing::debug!("降噪[双边]耗时: {}ms", t.elapsed().as_millis());
         Ok(())
     }
 }

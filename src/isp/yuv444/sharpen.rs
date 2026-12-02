@@ -23,6 +23,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct SharpenConfig {
     /// 站 bypass（true = 不登记进 pipe，直通；与其它站同一语义）
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub bypass: bool,
     /// unsharp 强度 amount（0~2，默认 1.0）：out = px + amount×(px − blur(px))
     /// ——差值的放大倍数，正向增强另乘白边抑制比。越大边缘越脆，超 ~0.8
@@ -42,12 +43,16 @@ pub struct SharpenConfig {
     pub white_edge_dilate: u32,
     // ---- debug dump（不影响像素，不进缓存键）----
     /// dump shoot 边缘图 → debug/sharpen_shoot_dump.bmp
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub dump_shoot: bool,
     /// dump 曲线查表 → debug/sharpen_curve_dump.txt
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub dump_curve: bool,
     /// dump 锐化前后 Y → debug/sharpen_y_before/after.bmp
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub dump_y: bool,
     /// dump 抑制前后增强量 → debug/sharpen_delta_before/after.bmp
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub dump_enhance: bool,
 }
 
@@ -143,7 +148,6 @@ impl Stage for Sharpen {
         cfg.sharpen.bypass
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
-        let t = std::time::Instant::now();
         let sc = &cfg.sharpen;
         let lut = sc.white_edge_lut();
         // 原地取出 Yuv444（mem::replace 占位，零拷贝）
@@ -167,7 +171,6 @@ impl Stage for Sharpen {
             sc.white_edge_dilate,
             need_shoot,
             &DumpFlags {
-                shoot: sc.dump_shoot,
                 curve: sc.dump_curve,
                 y: sc.dump_y,
                 enhance: sc.dump_enhance,
@@ -178,7 +181,6 @@ impl Stage for Sharpen {
             frame.shoot_mask = Some(Plane::new(w as u32, h as u32, m));
         }
         frame.px = PixelData::Yuv444(yuv);
-        tracing::debug!("锐化耗时: {}ms", t.elapsed().as_millis());
         Ok(())
     }
 }
@@ -426,10 +428,10 @@ pub fn gaussian_blur(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
     image::imageops::blur(&img, sigma).into_raw()
 }
 
-/// debug dump 开关组
+/// debug dump 开关组（shoot 图的 dump 条件由 need_shoot 决定——
+/// `dump_shoot` 已并入 need_shoot，产物存在即 dump，无需独立开关位）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DumpFlags {
-    pub shoot: bool,
     pub curve: bool,
     pub y: bool,
     pub enhance: bool,

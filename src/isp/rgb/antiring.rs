@@ -25,6 +25,7 @@ pub struct AntiringConfig {
     /// 站 bypass（true = 不登记进 pipe，直通）。依赖锐化链产出的 shoot 掩码
     /// 做定向——锐化 bypass 或曲线关闭时本站随之强制 bypass（build 期依赖
     /// 编码）。强边显"肉"或怀疑压细节时可 bypass 掉对比
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub bypass: bool,
 }
 
@@ -75,7 +76,6 @@ impl Stage for Antiring {
             PixelData::Rgb8(p) => p,
             other => return Err(format!("antiring 站输入须 Rgb8，实得 {:?}", other.format())),
         };
-        let t = std::time::Instant::now();
         antiring(
             &src.data,
             src.w as usize,
@@ -85,7 +85,6 @@ impl Stage for Antiring {
             out.h as usize,
             &mask.data,
         );
-        tracing::info!("防振铃耗时: {:.0}ms", t.elapsed().as_secs_f64() * 1000.0);
         frame.px = PixelData::Rgb8(out);
         Ok(())
     }

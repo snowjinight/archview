@@ -117,6 +117,77 @@ pub enum ImageSource {
     Stream(Arc<dyn ArchiveVFS>, VirtualEntry),
     /// 7z/RAR：读 extract 会话已落盘的缓存文件
     File(PathBuf),
+    /// raw dump 软解序列（§23.8 单栏多帧图片模型）：N 帧 = N 张独立图片，
+    /// 按帧号经 isp pipe 解码进 tex-lru。`RawSeqInfo` 携带帧参数 + 内层
+    /// 读源（Stream/File——读段复用 rawdec::read_frame_bytes，FrameReader
+    /// 对内层源 open）
+    Raw(Arc<RawSeqInfo>),
+}
+
+/// 手写 Debug（`Stream` 的 VFS trait 对象无 Debug；只打变体名 + 条目名/路径）
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageSource::Stream(_, e) => write!(f, "Stream({:?})", e.name),
+            ImageSource::File(p) => write!(f, "File({:?})", p),
+            ImageSource::Raw(s) => write!(f, "Raw({:?} {}x{})", s.info.pixfmt, s.info.w, s.info.h),
+        }
+    }
+}
+
+/// raw 软解序列元数据（`ImageSource::Raw` 载荷；UI 在 play/load_extracted
+/// 路由判定通过后构造一次，ImageService 按 key 记住它）
+#[derive(Debug)]
+pub struct RawSeqInfo {
+    /// 内层读源（zip 流 / 落盘缓存文件）
+    pub source: ImageSource,
+    /// 帧参数（宽高/格式/帧数/位深），raw_frame_info 派生
+    pub info: crate::rawdec::RawFrameInfo,
+}
+
+/// raw 帧缓存条目（`RawSeqState.frames` 按帧号索引）：与 `RawFrameTex`
+/// 同构——contrast + isp_hash 双陈旧判定，纹理与直方图同源同帧
+struct RawFrameTex {
+    contrast: i32,
+    /// 解码时的 ISP 参数哈希（全局 [isp] 全字段，§23.9）
+    isp_hash: u64,
+    tex: egui::TextureHandle,
+    /// 直方图（worker 在 pipe 出口像素上统计，与纹理同源同帧）
+    hist: Histogram,
+}
+
+/// raw 序列状态（ImageService 内部二级表 `raw_seqs` 的值，§23.8）：
+/// 一个 raw dump 文件 = 一个序列，持帧参数 / 读源 / 帧游标 / 排列解析
+/// 缓存 / per-seq 帧表（吸收原 RawFrameService.frames 的单栏语义）
+struct RawSeqState {
+    info: crate::rawdec::RawFrameInfo,
+    source: ImageSource,
+    /// 帧游标（←/→ 步进，钳 0..frame_count-1）
+    cursor: usize,
+    /// bayer_auto16le 排列解析结果（key → 落定 pixfmt）：探测 = 整帧读 +
+    /// 全图统计，整包不变；探针与帧解码共用
+    resolved: Option<String>,
+    /// 已就绪帧（按帧号）
+    frames: HashMap<usize, RawFrameTex>,
+}
+
+/// raw 帧在途条目（按 (key, 帧号) 键控；contrast 不入键——同帧调对比度
+/// 直接覆盖占位重发，旧代次迟到产物按 gen 丢弃）
+#[derive(Clone)]
+struct RawPending {
+    at: Instant,
+    /// 解码段计时起点（None = 仍在排队/读段）
+    decode_at: Option<Instant>,
+    /// raw 解码代次（与 base_gen 同源单调计数，独立于图片 pending）
+    gen: u64,
+    token: u64,
+    class: IoClass,
+    /// 提交时的 ISP 参数快照 + 哈希（worker 按快照跑 pipe；产物落地时哈希
+    /// 原样写进帧表，避免 spawn→ready 间隙 set_isp 改参数导致哈希与像素错配）
+    isp: IspConfig,
+    isp_hash: u64,
+    /// 提交时的 per-file 对比度步数（幂等守卫比对要素）
+    contrast: i32,
 }
 
 /// UI 线程每帧 poll 到的事件
@@ -235,6 +306,35 @@ enum ImgMsg {
     FullFailed {
         key: ImgKey,
         epoch: u64,
+    },
+    /// raw 帧代理读 buffer（§23.8）：读线程 `read_frame_bytes` 读毕投回，
+    /// poll 收到后 spawn 纯 CPU 解码 worker（rawdec::convert_frame）。
+    /// info = 读段可能改写的帧参数（bayer_auto 排列落定）；resolved = 排列
+    /// 解析结果（入 RawSeqState.resolved 缓存）
+    RawBuffer {
+        key: ImgKey,
+        frame: usize,
+        gen: u64,
+        data: Vec<u8>,
+        info: crate::rawdec::RawFrameInfo,
+        resolved: Option<String>,
+    },
+    /// raw 帧解码就绪（worker 回执）：gen = 提交时代次；isp_hash / contrast
+    /// 随产物记录进帧表供陈旧判定
+    RawReady {
+        key: ImgKey,
+        frame: usize,
+        gen: u64,
+        img: egui::ColorImage,
+        hist: Histogram,
+    },
+    /// raw 帧读段/解码段失败（读段失败由 on_done 直接投；worker 失败/
+    /// panic 同款）。UI 据此对当前显示帧回退 mpv
+    RawFailed {
+        key: ImgKey,
+        frame: usize,
+        gen: u64,
+        error: String,
     },
 }
 
@@ -373,6 +473,18 @@ pub struct ImageService {
     /// 旋转只存会话内存——request 时下发给 worker 覆盖文件 EXIF 方向。
     /// 可写格式不走此表（直接写回文件）
     rotoverride: HashMap<ImgKey, u8>,
+    /// **raw 序列二级表**（§23.8，决议 #19：raw 帧与图片共享 tex-lru 容量
+    /// `image_cache_count`）：key → 序列状态（帧参数/读源/游标/帧表）。
+    /// 不扩 ImgKey 元组（对现有 LRU 代码扰动最小）；游标步进即换帧号
+    /// = 新 key 语义，走与图片翻页同构的 ±1 帧预取链
+    raw_seqs: HashMap<ImgKey, RawSeqState>,
+    /// raw 帧在途（(key, 帧号) 键控；contrast 不入键，同帧调对比度覆盖重发）
+    raw_pending: HashMap<(ImgKey, usize), RawPending>,
+    /// raw 帧解码代次（单调递增）：raw_pending/RawBuffer/RawReady 回传比对
+    raw_gen: u64,
+    /// raw 帧 tex-lru 时序（front = 最近显示；back = 逐出候选）。全局
+    /// 计数 ≤ cap：所有序列的已就绪帧合计受 `image_cache_count` 约束
+    raw_lru: VecDeque<(ImgKey, usize)>,
 }
 
 impl ImageService {
@@ -407,6 +519,10 @@ impl ImageService {
             natives_bytes: 0,
             orientations: HashMap::new(),
             rotoverride: HashMap::new(),
+            raw_seqs: HashMap::new(),
+            raw_pending: HashMap::new(),
+            raw_gen: 0,
+            raw_lru: VecDeque::new(),
         }
     }
 
@@ -461,6 +577,28 @@ impl ImageService {
         if self.full_failed.as_ref() == Some(&key) {
             self.full_failed = None;
         }
+        // raw 序列：清全部帧 + 在途（新配置重解），序列元数据（帧参数/读源/
+        // 游标/排列解析）保留——它们与解码配置无关
+        self.invalidate_raw(key);
+    }
+
+    /// raw 序列重载：清帧表 + 在途占位（摘队），保留序列元数据与游标
+    fn invalidate_raw(&mut self, key: ImgKey) {
+        if let Some(s) = self.raw_seqs.get_mut(&key) {
+            s.frames.clear();
+        }
+        self.raw_lru.retain(|(k, _)| *k != key);
+        let stale: Vec<usize> = self
+            .raw_pending
+            .keys()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, f)| *f)
+            .collect();
+        for f in stale {
+            if let Some(p) = self.raw_pending.remove(&(key, f)) {
+                self.sched.cancel_token(p.class, p.token);
+            }
+        }
     }
 
     /// 丢弃指定条目全部缓存**含 natives 原图**（旋转/评级写回后专用）：
@@ -494,6 +632,19 @@ impl ImageService {
         for (k, token) in tokens {
             if self.sched.cancel_token(IoClass::Prefetch, token) > 0 {
                 self.pending.remove(&k);
+                n += 1;
+            }
+        }
+        // raw 邻帧预取同款：Prefetch 类占位摘队（Decode 类当前帧不动）
+        let raw_tokens: Vec<((ImgKey, usize), u64)> = self
+            .raw_pending
+            .iter()
+            .filter(|(_, p)| p.class == IoClass::Prefetch)
+            .map(|(k, p)| (*k, p.token))
+            .collect();
+        for (k, token) in raw_tokens {
+            if self.sched.cancel_token(IoClass::Prefetch, token) > 0 {
+                self.raw_pending.remove(&k);
                 n += 1;
             }
         }
@@ -544,10 +695,257 @@ impl ImageService {
         name: &str,
         class: IoClass,
     ) {
+        // raw 软解序列（§23.8）：按 key 登记序列（首见插入，再见刷新元数据
+        // 但保留游标），请求游标帧（Decode/Prefetch 按调用方）+ ±1 预取
+        if let ImageSource::Raw(seq) = &source {
+            self.request_raw(key, seq.clone(), name, class);
+            return;
+        }
         if self.pending.contains_key(&key) || self.pos(key).is_some() {
             return;
         }
         self.submit_base(key, source, max_dim, name, class);
+    }
+
+    /// 当前 ISP 参数哈希（§23.9 缓存键）：全局 `[isp]` 全字段——任一变更
+    /// 即视为不同产物（热重载后即使未 invalidate，下次 request 守卫也按
+    /// 哈希判定陈旧重解）
+    fn raw_hash(&self, _info: &crate::rawdec::RawFrameInfo) -> u64 {
+        self.isp.hash_key()
+    }
+
+    /// raw 序列请求（幂等）：登记/刷新序列 → 请求 [cursor-1, cursor,
+    /// cursor+1]（±1 帧预取同构图片翻页链：当前帧按调用方 class，邻帧
+    /// Prefetch 让路）。帧陈旧判定三要素：contrast（contrast_map 实时读）
+    /// + isp_hash（全局 ∘ 预设）+ 帧号；在途同帧不重发
+    fn request_raw(
+        &mut self,
+        key: ImgKey,
+        seq: Arc<RawSeqInfo>,
+        name: &str,
+        class: IoClass,
+    ) {
+        let hash = self.raw_hash(&seq.info);
+        let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
+        // 首见：插入序列（游标 0）；再见：帧参数/读源可能因配置重载变化
+        //（预设改 pixfmt/宽高），刷新但保留游标（钳到新帧数）
+        match self.raw_seqs.get_mut(&key) {
+            None => {
+                self.raw_seqs.insert(
+                    key,
+                    RawSeqState {
+                        info: seq.info.clone(),
+                        source: seq.source.clone(),
+                        cursor: 0,
+                        resolved: None,
+                        frames: HashMap::new(),
+                    },
+                );
+            }
+            Some(s) => {
+                s.info = seq.info.clone();
+                s.source = seq.source.clone();
+                s.cursor = s.cursor.min(seq.info.frame_count.saturating_sub(1));
+            }
+        }
+        let max = seq.info.frame_count.saturating_sub(1);
+        let cur = self.raw_seqs[&key].cursor;
+        let mut wants: Vec<(usize, IoClass)> = Vec::with_capacity(3);
+        wants.push((cur, class));
+        if cur < max {
+            wants.push((cur + 1, IoClass::Prefetch));
+        }
+        if cur > 0 {
+            wants.push((cur - 1, IoClass::Prefetch));
+        }
+        for (fi, cls) in wants {
+            self.request_raw_frame(key, fi, hash, contrast, name, cls);
+        }
+    }
+
+    /// 单帧请求（幂等守卫：已就绪且 contrast/哈希相符 / 在途 / 序列无此帧）
+    fn request_raw_frame(
+        &mut self,
+        key: ImgKey,
+        fi: usize,
+        hash: u64,
+        contrast: i32,
+        name: &str,
+        class: IoClass,
+    ) {
+        let Some(s) = self.raw_seqs.get(&key) else { return };
+        let fi = fi.min(s.info.frame_count.saturating_sub(1));
+        // 幂等守卫：已就绪且 contrast/哈希相符、或在途且参数相符（同帧调
+        // 对比度/热重载改参数 = 覆盖重发：占位换新代次，旧 worker 迟到产物
+        // 按 gen 丢弃）
+        if s.frames.get(&fi).is_some_and(|t| t.contrast == contrast && t.isp_hash == hash) {
+            return;
+        }
+        if let Some(p) = self.raw_pending.get(&(key, fi)) {
+            if p.contrast == contrast && p.isp_hash == hash {
+                return;
+            }
+        }
+        // 读段参数快照：排列缓存命中则 pixfmt 落定（worker 免重探测）
+        let mut info = s.info.clone();
+        if let Some(r) = &s.resolved {
+            info.pixfmt = r.clone();
+            info.auto_bayer = false;
+        }
+        let source = s.source.clone();
+        self.raw_gen += 1;
+        let gen = self.raw_gen;
+        let token = self.next_token;
+        self.next_token += 1;
+        // 覆盖重发：旧占位若仍排队则摘队（在读不摘，读毕按代次丢弃）
+        if let Some(old) = self.raw_pending.remove(&(key, fi)) {
+            self.sched.cancel_token(old.class, old.token);
+        }
+        self.raw_pending.insert(
+            (key, fi),
+            RawPending {
+                at: Instant::now(),
+                decode_at: None,
+                gen,
+                token,
+                class,
+                isp: self.isp.clone(),
+                isp_hash: hash,
+                contrast,
+            },
+        );
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let job_name = format!("raw帧 {name} f{fi}");
+        let work = Box::new(move || match crate::rawdec::read_frame_bytes(&source, &mut info, fi) {
+            Ok((data, resolved)) => {
+                let _ = tx.send(ImgMsg::RawBuffer { key, frame: fi, gen, data, info, resolved });
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        });
+        let tx_done = self.tx.clone();
+        let on_done = Box::new(move |r: Result<Vec<u8>, String>| {
+            if let Err(e) = r {
+                let _ = tx_done.send(ImgMsg::RawFailed { key, frame: fi, gen, error: e });
+            }
+            ctx.request_repaint();
+        });
+        self.sched.submit(IoJob {
+            name: job_name,
+            class,
+            token,
+            // 整帧 24~48MB 级：heavy（与 RawFrameService 同口径）
+            heavy: true,
+            work,
+            on_done,
+        });
+    }
+
+    /// raw 帧游标步进（←/→，§23.8.1）：钳 0..frame_count-1；返回是否变化。
+    /// 变化即请求新游标帧（Decode）+ ±1 预取，旧帧保留在帧表（翻回即命中）
+    pub fn raw_step(&mut self, key: ImgKey, delta: i32) -> bool {
+        let Some(info) = self.raw_seqs.get(&key).map(|s| s.info.clone()) else {
+            return false;
+        };
+        let max = info.frame_count.saturating_sub(1);
+        let nc = (self.raw_seqs[&key].cursor as i64 + delta as i64).clamp(0, max as i64) as usize;
+        if nc == self.raw_seqs[&key].cursor {
+            return false;
+        }
+        self.raw_seqs.get_mut(&key).expect("seq 存在").cursor = nc;
+        let hash = self.raw_hash(&info);
+        let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
+        let name = format!("{key:?}");
+        let mut wants: Vec<(usize, IoClass)> = vec![(nc, IoClass::Decode)];
+        if nc < max {
+            wants.push((nc + 1, IoClass::Prefetch));
+        }
+        if nc > 0 {
+            wants.push((nc - 1, IoClass::Prefetch));
+        }
+        for (fi, cls) in wants {
+            self.request_raw_frame(key, fi, hash, contrast, &name, cls);
+        }
+        true
+    }
+
+    /// raw 序列帧游标 (当前帧, 帧总数)；非 raw key = None（键位路由判据：
+    /// `frame_count > 1` 决定 ←/→ 是翻帧还是失效、Space 自动播放对象）
+    pub fn raw_cursor(&self, key: ImgKey) -> Option<(usize, usize)> {
+        self.raw_seqs
+            .get(&key)
+            .map(|s| (s.cursor, s.info.frame_count))
+    }
+
+    /// raw 序列元数据（探针 request_probe 需帧参数 + 读源；UI 帧角标用）
+    pub fn raw_seq(&self, key: ImgKey) -> Option<Arc<RawSeqInfo>> {
+        self.raw_seqs
+            .get(&key)
+            .map(|s| Arc::new(RawSeqInfo { source: s.source.clone(), info: s.info.clone() }))
+    }
+
+    /// 序列排列解析结果写回（UI 探针链 rawdec 解析落定后同步，两链共用）
+    pub fn set_raw_resolved(&mut self, key: ImgKey, pixfmt: String) {
+        if let Some(s) = self.raw_seqs.get_mut(&key) {
+            s.resolved = Some(pixfmt);
+        }
+    }
+
+    /// raw 帧纯 CPU 解码 worker（RawBuffer 投回后 spawn，设计 §19 D3）：
+    /// rawdec::convert_frame（isp pipe Tier::Raw + contrast LUT）+ 直方图
+    fn spawn_raw_worker(
+        &mut self,
+        key: ImgKey,
+        frame: usize,
+        gen: u64,
+        data: Vec<u8>,
+        info: crate::rawdec::RawFrameInfo,
+        contrast: i32,
+        isp: IspConfig,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let r = std::thread::Builder::new()
+            .name("rawcvt".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::rawdec::convert_frame(&info, &data, contrast, &isp)
+                }))
+                .map_err(|_| "raw 帧解码线程 panic".to_string())
+                .and_then(|r| r);
+                let _ = tx.send(match res {
+                    Ok((img, _, hist)) => ImgMsg::RawReady { key, frame, gen, img, hist },
+                    Err(error) => ImgMsg::RawFailed { key, frame, gen, error },
+                });
+                ctx.request_repaint();
+            });
+        if r.is_err() {
+            tracing::error!("raw 解码线程创建失败: {key:?} f{frame}");
+            let _ = self.tx.send(ImgMsg::RawFailed {
+                key,
+                frame,
+                gen,
+                error: "raw 解码线程创建失败".into(),
+            });
+        }
+    }
+
+    /// raw 帧 tex-lru 入队 + 全局容量逐出（所有序列合计 ≤ cap）：逐出跳过
+    /// 当前显示帧（shown, cursor）
+    fn raw_lru_push(&mut self, key: ImgKey, frame: usize) {
+        self.raw_lru.retain(|&(k, f)| !(k == key && f == frame));
+        self.raw_lru.push_front((key, frame));
+        let cur = self.shown.and_then(|k| self.raw_seqs.get(&k).map(|s| (k, s.cursor)));
+        while self.raw_lru.len() > self.cap {
+            let Some(pos) = self.raw_lru.iter().rposition(|e| Some(*e) != cur) else {
+                break;
+            };
+            let (k, f) = self.raw_lru.remove(pos).expect("pos 有效");
+            if let Some(s) = self.raw_seqs.get_mut(&k) {
+                s.frames.remove(&f);
+            }
+        }
     }
 
     /// 提交代理读任务（D3）：pending 占位（解码参数随条目存）→ IoJob 入
@@ -891,6 +1289,26 @@ impl ImageService {
                 );
             }
         }
+        // raw 帧看门狗（与 RawFrameService 同款分段计时）：读段超
+        // FULL_READ_TIMEOUT（整帧 24~48MB，NAS 慢盘大读常态）/ 解码段超
+        // PENDING_TIMEOUT → 剔除占位可重试（摘队），不记终态失败
+        let raw_expired: Vec<(ImgKey, usize)> = self
+            .raw_pending
+            .iter()
+            .filter(|(_, p)| match p.decode_at {
+                Some(t0) => now.duration_since(t0) > PENDING_TIMEOUT,
+                None => now.duration_since(p.at) > FULL_READ_TIMEOUT,
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for k in raw_expired {
+            if let Some(p) = self.raw_pending.remove(&k) {
+                let dropped = self.sched.cancel_token(p.class, p.token);
+                tracing::error!(
+                    "raw 帧解码超时剔除，可重试: {k:?}（摘队 {dropped}）"
+                );
+            }
+        }
         // 原图看门狗（分段计时，设计 §19）：读段超时 = 可重试剔除（排队+
         // 读段慢是 NAS 常态，放宽 FULL_READ_TIMEOUT 且不进 full_failed，
         // 触发方重触发自然重发）；解码段超时 = 永久放弃（重触发条件
@@ -1140,6 +1558,74 @@ impl ImageService {
                         tracing::debug!("迟到 FullBuffer 丢弃（代次不符）{key:?}");
                     }
                 }
+                ImgMsg::RawBuffer { key, frame, gen, data, info, resolved } => {
+                    // 排列解析结果入序列缓存（无论占位是否在途：解析值是
+                    // per-file 事实，迟到/被剔请求的探测结果同样有效）
+                    if let Some(r) = &resolved {
+                        self.set_raw_resolved(key, r.clone());
+                    }
+                    // 占位归属校验（代次）：已剔除（看门狗/invalidate）或已被
+                    // 重发覆盖（调对比度）的请求迟到回执丢弃
+                    let Some(p) = self
+                        .raw_pending
+                        .get_mut(&(key, frame))
+                        .filter(|p| p.gen == gen)
+                    else {
+                        tracing::debug!("迟到 RawBuffer 丢弃（代次不符）{key:?} f{frame}");
+                        continue;
+                    };
+                    p.decode_at = Some(Instant::now());
+                    let p = p.clone();
+                    let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
+                    self.spawn_raw_worker(key, frame, gen, data, info, contrast, p.isp);
+                }
+                ImgMsg::RawReady { key, frame, gen, img, hist } => {
+                    let gen_ok = self
+                        .raw_pending
+                        .get(&(key, frame))
+                        .is_some_and(|p| p.gen == gen);
+                    if !gen_ok {
+                        tracing::debug!("迟到 RawReady 丢弃（代次不符）{key:?} f{frame}");
+                        continue;
+                    }
+                    // 占位出队时取走提交期哈希（产物元数据：后续幂等守卫比对）
+                    let hash = self
+                        .raw_pending
+                        .remove(&(key, frame))
+                        .map(|p| p.isp_hash)
+                        .unwrap_or(0);
+                    let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
+                    let tex = self.ctx.load_texture(
+                        format!("img-raw-{}-{}-f{frame}", key.0, key.1),
+                        img,
+                        TEX_OPTS,
+                    );
+                    if let Some(s) = self.raw_seqs.get_mut(&key) {
+                        s.frames.insert(
+                            frame,
+                            RawFrameTex { contrast, isp_hash: hash, tex, hist },
+                        );
+                    }
+                    self.raw_lru_push(key, frame);
+                    out.push(ImgEvent::Ready(key));
+                }
+                ImgMsg::RawFailed { key, frame, gen, error } => {
+                    if self
+                        .raw_pending
+                        .get(&(key, frame))
+                        .is_some_and(|p| p.gen == gen)
+                    {
+                        self.raw_pending.remove(&(key, frame));
+                        // 只对当前显示帧报 Failed（UI 回退 mpv）；预取帧失败
+                        // 只记日志（翻到时 request 守卫不命中会重发）
+                        let cur = self.raw_seqs.get(&key).map(|s| s.cursor);
+                        if cur == Some(frame) {
+                            out.push(ImgEvent::Failed(key, error));
+                        } else {
+                            tracing::debug!("raw 预取帧解码失败 {key:?} f{frame}: {error}");
+                        }
+                    }
+                }
             }
         }
         out
@@ -1175,13 +1661,22 @@ impl ImageService {
         self.frame_ex(key, true)
     }
 
-    /// 直方图（静态图全图 / 动图首帧），随纹理进 LRU。未解码/已逐出 =
-    /// None；UI 覆盖层据此显示"解码中/不可用"。不触碰 LRU 时序（不像
-    /// frame() 提队首——只读旁路，不干扰翻页保护语义）
+    /// 直方图（静态图全图 / 动图首帧 / raw 当前帧），随纹理进 LRU。
+    /// 未解码/已逐出 = None；UI 覆盖层据此显示"解码中/不可用"。
+    /// 不触碰 LRU 时序（不像 frame() 提队首——只读旁路，不干扰翻页保护语义）
     pub fn histogram(&self, key: ImgKey) -> Option<&Histogram> {
+        if let Some(h) = self.raw_frame_now(key).map(|t| &t.hist) {
+            return Some(h);
+        }
         self.pos(key)
             .and_then(|p| self.cache.get(p))
             .and_then(|(_, c)| c.hist.as_ref())
+    }
+
+    /// raw 序列当前游标帧的缓存条目（未就绪/已逐出 = None）
+    fn raw_frame_now(&self, key: ImgKey) -> Option<&RawFrameTex> {
+        let s = self.raw_seqs.get(&key)?;
+        s.frames.get(&s.cursor)
     }
 
     /// orig-lru 逐出保护：单图当前显示或对比显示集合内的条目不可逐出
@@ -1198,6 +1693,13 @@ impl ImageService {
     /// 失效——缩放中的 full 由现有 per-frame ensure 按需重触发
     ///（natives 命中免二次熵解码）
     pub fn refresh_contrast(&mut self, key: ImgKey, max_dim: u32) -> bool {
+        // raw 序列：contrast 在 worker 内进 pipe（直方图同源），不能像图片
+        // 那样 native 重建——按新 contrast 重发游标帧 + ±1（帧号相同、
+        // contrast 不同即陈旧；旧代次在途产物按 gen 丢弃）
+        if let Some(seq) = self.raw_seq(key) {
+            self.request_raw(key, seq, &format!("{key:?}"), IoClass::Decode);
+            return true;
+        }
         if self.full.as_ref().is_some_and(|(k, _)| *k == key) {
             self.full = None;
         }
@@ -1258,6 +1760,18 @@ impl ImageService {
         key: ImgKey,
         drop_stale_full: bool,
     ) -> Option<(egui::TextureHandle, Option<Duration>)> {
+        // raw 序列：当前游标帧（无播放时钟——多帧图片模型，翻帧由 raw_step
+        // 驱动；rest 恒 None）。提 raw_lru 队首 + 标记显示中（逐出保护）
+        if self.raw_seqs.contains_key(&key) {
+            self.shown = Some(key);
+            if drop_stale_full && self.full.as_ref().is_some_and(|(k, _)| *k != key) {
+                self.full = None;
+            }
+            let cur = self.raw_seqs[&key].cursor;
+            self.raw_lru_push(key, cur);
+            let tex = self.raw_frame_now(key).map(|t| t.tex.clone());
+            return tex.map(|t| (t, None));
+        }
         let pos = self.pos(key)?;
         // 原图单槽生命周期跟随显示条目：切条目即弃（旧原图显存大不留驻）；
         // 放弃标记不清——解码失败是确定性的，重试只会再失败一遍
@@ -1302,13 +1816,21 @@ impl ImageService {
             .load_texture(format!("img-{}-{}-f{i}", key.0, key.1), image, TEX_OPTS)
     }
 
-    /// 缓存命中判定（不打乱 LRU 顺序；`cached` 会把命中项移到队首）
+    /// 缓存命中判定（不打乱 LRU 顺序；`cached` 会把命中项移到队首）。
+    /// raw 序列：当前游标帧就绪才算命中（翻帧后新帧未就绪 = 未命中，
+    /// UI 占位/自愈逻辑与图片一致）
     pub fn has(&self, key: ImgKey) -> bool {
+        if self.raw_seqs.contains_key(&key) {
+            return self.raw_frame_now(key).is_some();
+        }
         self.pos(key).is_some()
     }
 
     /// 解码中（含等待 poll）判定
     pub fn is_pending(&self, key: ImgKey) -> bool {
+        if let Some(s) = self.raw_seqs.get(&key) {
+            return self.raw_pending.contains_key(&(key, s.cursor));
+        }
         self.pending.contains_key(&key)
     }
 
@@ -1320,16 +1842,37 @@ impl ImageService {
         self.sched.cancel(IoClass::Decode);
         self.sched.cancel(IoClass::Prefetch);
         self.pending.clear();
+        self.raw_pending.clear();
+        self.raw_gen += 1;
         if self.full_pending.take().is_some() {
             self.full_epoch += 1;
         }
     }
 
-    /// 静态图判定（动图不做原图升级：全帧原图显存不可控）
+    /// 静态图判定（动图不做原图升级：全帧原图显存不可控）。raw 帧无"原图"
+    /// 可升级（§23.8：不进 full-slot），恒 false
     pub fn is_static(&self, key: ImgKey) -> bool {
+        if self.raw_seqs.contains_key(&key) {
+            return false;
+        }
         self.cache
             .iter()
             .any(|(k, c)| *k == key && c.frames.len() == 1)
+    }
+
+    /// raw 序列清理（退出/切换 raw 文件时调用）：清序列表 + 帧表 + 在途
+    /// 占位（摘队）。序列元数据随 key 一并丢弃（下次 play 重建）
+    pub fn retain_raw_seqs(&mut self, keys: &[ImgKey]) {
+        let stale: Vec<ImgKey> = self
+            .raw_seqs
+            .keys()
+            .filter(|k| !keys.contains(k))
+            .copied()
+            .collect();
+        for k in stale {
+            self.invalidate_raw(k);
+            self.raw_seqs.remove(&k);
+        }
     }
 
     /// 原图纹理是否就绪
@@ -1452,6 +1995,9 @@ fn read_source_bytes(source: &ImageSource) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
             Ok(buf)
         }
+        // raw 序列不走整文件读（request 对 Raw 变体分流到 request_raw，按帧
+        // 经 rawdec::read_frame_bytes 读）；到此处 = 调用方误用
+        ImageSource::Raw(_) => Err("Raw 序列不支持整文件读取（应按帧读）".into()),
     }
 }
 
@@ -3243,5 +3789,219 @@ mod tests {
             "在途槽不得被覆盖"
         );
         assert_eq!(svc.sched.queued(IoClass::Decode), 0, "不得为第二个 full 入队");
+    }
+
+    // ---- raw 软解序列（§23.8 多帧图片模型）----
+
+    /// 测试用 NV12 多帧文件：4×2，n 帧，每帧 Y 全 = 128（中性灰）
+    fn raw_nv12_file(dir: &std::path::Path, n: usize) -> (ImageSource, crate::rawdec::RawFrameInfo, std::path::PathBuf) {
+        let (w, h) = (4u32, 2u32);
+        let fb = (w * h * 3 / 2) as usize;
+        let p = dir.join(format!("t{n}.nv12"));
+        std::fs::write(&p, vec![128u8; fb * n]).unwrap();
+        let rl = crate::rawdec::RawLoad {
+            w,
+            h,
+            pixfmt: "nv12".into(),
+            fps: 25.0,
+            bit_shift: 0,
+            auto_bayer: false,
+        };
+        let info = crate::rawdec::raw_frame_info(&rl, (fb * n) as u64).unwrap();
+        assert_eq!(info.frame_count, n);
+        (ImageSource::File(p.clone()), info, p)
+    }
+
+    fn raw_svc() -> (ImageService, std::path::PathBuf) {
+        // 每测试独立目录（并行跑互不删对方文件）：原子计数器区分
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("archview_rawseq_{}_{n}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        (ImageService::new(egui::Context::default(), 3, Default::default(), 0, test_sched()), dir)
+    }
+
+    /// 自旋直到条件满足（后台读 + 解码线程毫秒级；上限 10s 防死等）
+    fn spin_until(svc: &mut ImageService, mut f: impl FnMut(&ImageService) -> bool) {
+        let t0 = std::time::Instant::now();
+        while !f(svc) {
+            svc.poll();
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "等待超时");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// 游标帧 + ±1 预取链：request 后 f0（Decode）+ f1（Prefetch）就绪、f2 不
+    /// 发；raw_step(+1) 后 f2 预取补上，翻回 f0 命中帧表不重解；is_static 恒 false
+    #[test]
+    fn rawseq_游标与预取链() {
+        let (mut svc, dir) = raw_svc();
+        let key = (7, 0);
+        let (inner, info, _) = raw_nv12_file(&dir, 3);
+        let seq = Arc::new(RawSeqInfo { source: inner, info });
+        svc.request(key, ImageSource::Raw(seq.clone()), 4096, "t.nv12", IoClass::Decode);
+        assert!(svc.is_pending(key), "游标帧在途");
+        assert!(!svc.has(key), "未就绪");
+        assert!(!svc.is_static(key), "raw 无原图升级");
+        // f0 + f1 就绪（f2 未请求）
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames.contains_key(&1));
+        let s = &svc.raw_seqs[&key];
+        assert!(s.frames.contains_key(&0) && s.frames.contains_key(&1));
+        assert!(!s.frames.contains_key(&2), "±1 预取只到 f1");
+        assert_eq!(svc.raw_cursor(key), Some((0, 3)));
+        assert!(svc.has(key));
+        assert!(svc.histogram(key).is_some(), "直方图随帧同源");
+        let tex0 = svc.frame(key).unwrap().0.id();
+        // 步进 +1：游标→1，f2 预取补上；f0/f1 仍在帧表
+        assert!(svc.raw_step(key, 1));
+        assert_eq!(svc.raw_cursor(key), Some((1, 3)));
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames.contains_key(&2));
+        assert!(svc.raw_seqs[&key].frames.contains_key(&0), "旧帧保留");
+        // 翻回 f0：命中帧表（同纹理 id，无重解）
+        assert!(svc.raw_step(key, -1));
+        let tex0b = svc.frame(key).unwrap().0.id();
+        assert_eq!(tex0, tex0b, "翻回命中 tex-lru");
+        assert!(svc.raw_pending.is_empty(), "无重解在途");
+        // 末端钳制：-1 再按不动；+2 到末帧后再按不动
+        assert!(!svc.raw_step(key, -1));
+        assert!(svc.raw_step(key, 1));
+        assert!(svc.raw_step(key, 1));
+        assert!(!svc.raw_step(key, 1), "末帧钳制");
+        assert_eq!(svc.raw_cursor(key), Some((2, 3)));
+        // 非 raw key：raw_step/raw_cursor 返回 false/None
+        assert!(!svc.raw_step((99, 0), 1));
+        assert_eq!(svc.raw_cursor((99, 0)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 缓存键陈旧判定（§23.9）：contrast 变更 / set_isp 参数变更 → 同帧视为
+    /// 不同产物重解（旧代次迟到产物按 gen 丢弃）
+    #[test]
+    fn rawseq_哈希敏感度() {
+        let (mut svc, dir) = raw_svc();
+        let key = (7, 1);
+        let (inner, info, _) = raw_nv12_file(&dir, 1);
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner.clone(), info: info.clone() })), 4096, "t.nv12", IoClass::Decode);
+        spin_until(&mut svc, |s| s.has(key));
+        let h0 = svc.raw_seqs[&key].frames[&0].isp_hash;
+        // ① contrast 变更 → refresh_contrast 对 raw 走重发（返回 true）
+        svc.contrast_map.borrow_mut().insert(key, 1);
+        assert!(svc.refresh_contrast(key, 4096));
+        assert!(svc.raw_pending.contains_key(&(key, 0)), "contrast 变更应重发");
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames[&0].contrast == 1);
+        assert_eq!(svc.raw_seqs[&key].frames[&0].isp_hash, h0, "contrast 不进哈希");
+        // ② set_isp 全局参数变更 → 同帧哈希变、request 重发
+        let mut cfg = IspConfig::OFF;
+        cfg.sharpen.bypass = false;
+        svc.set_isp(cfg);
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner.clone(), info: info.clone() })), 4096, "t.nv12", IoClass::Decode);
+        assert!(svc.raw_pending.contains_key(&(key, 0)), "isp 变更应重发");
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames[&0].isp_hash != h0);
+        // ③ Bayer 域参数变更（[isp.demosaic] 算法）→ 哈希变重发（nv12 不读
+        //    demosaic 但字段进哈希——任一影响像素的参数都不得漏网）
+        let h1 = svc.raw_seqs[&key].frames[&0].isp_hash;
+        let mut cfg2 = IspConfig::OFF;
+        cfg2.sharpen.bypass = false;
+        cfg2.demosaic.algo_str = "bilinear".into();
+        svc.set_isp(cfg2);
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner.clone(), info: info.clone() })), 4096, "t.nv12", IoClass::Decode);
+        assert!(svc.raw_pending.contains_key(&(key, 0)), "demosaic 算法变更应重发");
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames[&0].isp_hash != h1);
+        // 同参数再 request：幂等不重发
+        let seq = svc.raw_seq(key).unwrap();
+        svc.request(key, ImageSource::Raw(seq), 4096, "t.nv12", IoClass::Decode);
+        assert!(svc.raw_pending.is_empty(), "同参数幂等");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 容量逐出：全局 raw 帧数 ≤ cap，当前显示帧受保护；invalidate 清帧表
+    /// 保留序列元数据与游标；retain_raw_seqs 整表剔除
+    #[test]
+    fn rawseq_容量逐出与失效() {
+        let (mut svc, dir) = raw_svc();
+        let key = (7, 2);
+        let (inner, info, _) = raw_nv12_file(&dir, 6);
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner, info })), 4096, "t.nv12", IoClass::Decode);
+        spin_until(&mut svc, |s| s.raw_seqs[&key].frames.len() >= 2);
+        // 连翻 4 帧：每帧 ±1 预取，帧表上限 cap=3（当前显示帧受保护）
+        for _ in 0..4 {
+            svc.raw_step(key, 1);
+            spin_until(&mut svc, |s| s.has(key) && s.raw_pending.is_empty());
+        }
+        assert!(svc.raw_seqs[&key].frames.len() <= svc.cap, "全局帧数 ≤ cap");
+        assert!(svc.has(key), "当前帧仍在");
+        assert_eq!(svc.raw_cursor(key), Some((4, 6)));
+        // invalidate：帧表 + 在途清空，序列与游标保留（replay 语义）
+        svc.invalidate(key);
+        assert!(svc.raw_seqs[&key].frames.is_empty());
+        assert!(svc.raw_lru.is_empty());
+        assert_eq!(svc.raw_cursor(key), Some((4, 6)), "游标保留");
+        assert!(!svc.has(key));
+        // 重发：按游标帧重解
+        let seq = svc.raw_seq(key).unwrap();
+        svc.request(key, ImageSource::Raw(seq), 4096, "t.nv12", IoClass::Decode);
+        spin_until(&mut svc, |s| s.has(key));
+        assert!(svc.raw_seqs[&key].frames.contains_key(&4));
+        // retain_raw_seqs：不在名单的整表剔除
+        svc.retain_raw_seqs(&[]);
+        assert!(svc.raw_seqs.is_empty());
+        assert_eq!(svc.raw_cursor(key), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败回退：缺失文件 / 帧数不足 → Failed 事件（UI 据此回退 mpv）；
+    /// 预取帧失败静默（不报事件）；排列解析结果入序列缓存
+    #[test]
+    fn rawseq_失败事件() {
+        let (mut svc, dir) = raw_svc();
+        // 读源缺失：读段失败 → RawFailed → Failed(key)
+        let key = (7, 3);
+        let rl = crate::rawdec::RawLoad {
+            w: 4,
+            h: 2,
+            pixfmt: "nv12".into(),
+            fps: 25.0,
+            bit_shift: 0,
+            auto_bayer: false,
+        };
+        let info = crate::rawdec::raw_frame_info(&rl, 12).unwrap();
+        svc.request(key, ImageSource::Raw(Arc::new(RawSeqInfo { source: ImageSource::File(dir.join("nope.nv12")), info })), 4096, "t.nv12", IoClass::Decode);
+        let evs = loop {
+            let evs = svc.poll();
+            if !evs.is_empty() {
+                break evs;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(matches!(&evs[0], ImgEvent::Failed(k, _) if *k == key));
+        assert!(svc.raw_pending.is_empty());
+        // 预取帧失败静默：单帧文件但 frame_count 按 size 算成 2（文件实长
+        // 只有 1 帧，f1 读越界失败）——f0 就绪、f1 失败无事件
+        let key2 = (7, 4);
+        let (inner, _info, _) = raw_nv12_file(&dir, 1);
+        // 把 size 翻倍让 frame_count=2（f1 越界）
+        let info2 = crate::rawdec::raw_frame_info(
+            &crate::rawdec::RawLoad {
+                w: 4,
+                h: 2,
+                pixfmt: "nv12".into(),
+                fps: 25.0,
+                bit_shift: 0,
+                auto_bayer: false,
+            },
+            24,
+        )
+        .unwrap();
+        assert_eq!(info2.frame_count, 2);
+        svc.request(key2, ImageSource::Raw(Arc::new(RawSeqInfo { source: inner, info: info2 })), 4096, "t.nv12", IoClass::Decode);
+        let mut events = Vec::new();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) && (!svc.raw_pending.is_empty() || events.is_empty()) {
+            events.extend(svc.poll());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(svc.raw_seqs[&key2].frames.contains_key(&0), "f0 就绪");
+        assert!(events.iter().all(|e| matches!(e, ImgEvent::Ready(_))), "预取帧失败静默（事件数 {}）", events.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

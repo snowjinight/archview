@@ -52,7 +52,8 @@ const DR: usize = 8;
 const PR: usize = DR + 2;
 
 /// 权重 Q48：`w = 2⁴⁸ / sum²`，sum ∈ {0,1} → 1.0（饱和）。参考实现
-/// （除法版，测试对照用；生产路径走 [`weight_lut`]）
+/// （除法版，**仅测试对照用**；生产路径走 [`weight_lut`]）
+#[cfg(test)]
 #[inline(always)]
 fn weight_q48(sum: u32) -> u64 {
     match sum {

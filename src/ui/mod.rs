@@ -1053,6 +1053,11 @@ impl eframe::App for App {
         // 图片解码结果轮询（后台线程 → UI 线程上传纹理）
         self.poll_img();
         probe!("poll_img");
+        // raw 探针回执轮询（单图态 raw 软解序列的 Alt+点击像素探针走
+        // RawFrameService.request_probe；对比模式由 compare_tick 另行 poll，
+        // 此处 try_recv 空转零开销）
+        self.rawdec.poll();
+        probe!("poll_rawdec");
         // raw 直方图软解结果轮询（Ctrl+H 旁路：后台线程 → UI 线程取直方图）
         self.hist_raw.poll();
         probe!("poll_hist");

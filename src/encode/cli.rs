@@ -831,6 +831,7 @@ mod tests {
             height: 48,
             fps: 25.0,
             bit_shift: 0,
+            ..Default::default()
         });
         cfg
     }
@@ -918,6 +919,7 @@ mod tests {
             height: h,
             fps: 25.0,
             bit_shift: 0,
+            ..Default::default()
         };
         // 非 auto 伪格式不触探测：空 DirVFS 即可（vfs 仅 bayer_auto16le 用）
         let vfs = empty_vfs("rf");
@@ -966,6 +968,7 @@ mod tests {
             height: 0,
             fps: 25.0,
             bit_shift: 0,
+            ..Default::default()
         };
         // 16x8 RGGB 数据：主对角 R/B 差大、反对角 G-G 强相关 → 探测 rggb
         let (w, h) = (16u32, 8u32);
@@ -1133,6 +1136,7 @@ mod tests {
             height: 32,
             fps: 30.0,
             bit_shift: 0,
+            ..Default::default()
         });
         std::fs::write(d.join("cam_0.gray"), vec![0u8; 8]).unwrap();
         let e = collect_dir(&cfg2, &d).unwrap_err();

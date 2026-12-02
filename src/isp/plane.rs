@@ -28,7 +28,8 @@ impl<T> Plane<T> {
 }
 
 impl Plane<u8> {
-    /// 逐像素索引
+    /// 逐像素索引（算法站按需取用，通用访问器）
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn get(&self, x: usize, y: usize) -> u8 {
         self.data[y * self.stride as usize + x]
@@ -68,6 +69,8 @@ impl Cfa {
     }
 
     /// bayer_mode 编码（用户约定：0=grbg 1=rggb 2=bggr 3=gbrg）→ Cfa
+    ///（外部 CFA 算法 / encode 接入时按 mode 构造，预留访问器）
+    #[allow(dead_code)]
     pub const fn from_mode(mode: u8) -> Self {
         match mode {
             0 => Self::Grbg,
@@ -77,6 +80,8 @@ impl Cfa {
         }
     }
 
+    /// 排列名（与 `Cfa::parse` 互逆；缓存键 / 日志用，预留访问器）
+    #[allow(dead_code)]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rggb => "rggb",
@@ -153,6 +158,8 @@ impl Rgb8 {
         [b[0], b[1], b[2]]
     }
 
+    /// 逐像素可变切片（算法站原地改写用，通用访问器）
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn px_mut(&mut self, i: usize) -> &mut [u8] {
         &mut self.data[i * 3..i * 3 + 3]
@@ -241,6 +248,8 @@ impl PixelData {
         }
     }
 
+    /// 像素尺寸（通用访问器）
+    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         match self {
             PixelData::Bayer16(p) => (p.w, p.h),
@@ -261,6 +270,8 @@ impl PixelData {
         }
     }
 
+    /// 取 Yuv444 出口（直方图 exit = Yuv444 的消费者用，预留访问器）
+    #[allow(dead_code)]
     pub fn into_yuv444(self) -> Result<Yuv444, String> {
         match self {
             PixelData::Yuv444(p) => Ok(p),

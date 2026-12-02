@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct CcmConfig {
     /// 站 bypass（true = 不登记进 pipe，直通）。默认 true：默认管线不参与，
     /// raw 软解做传感器 → sRGB 校正时置 false（矩阵内容与登记与否正交）
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub bypass: bool,
     /// 3×3 矩阵，`matrix[out][in]`。默认单位阵
     pub matrix: [[f32; 3]; 3],

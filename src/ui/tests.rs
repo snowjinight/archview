@@ -1334,6 +1334,7 @@ fn raw_demux_opts_validation() {
         height: h,
         fps: 10.0,
         bit_shift: s,
+        ..Default::default()
     };
     let mut cfg = crate::config::Config::default();
     cfg.raw.demux = vec![mk("nv12", 64, 48, 0)];
@@ -2386,6 +2387,111 @@ fn compare_list_focus_and_master_rating() {
     assert!(app.compare.is_none(), "2 栏再减应自然退出对比模式");
     assert_eq!(app.playing, Some(master_idx), "退出对比回落播放主栏条目");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **路由即模态**（§23.7，决议 #18/#27）端到端：目录模式下 raw dump
+///（nv12 三帧）与普通图片同在——
+/// ① 默认 raw_pipe=true：raw 归**图片**标签页；play 走软解序列
+///（tex_image_key 命中、playing_is_image=true、is_video_playing=false、
+/// 帧游标 (0,3)）；←/→ 帧步进游标 +1；软解产物就绪进 ImageService
+/// ② raw_pipe=false 热重载：rebuild_view 把 raw 归回**视频**页；
+///    replay_current 走 mpv 分支（测试无 GL → ensure_player 报错），
+///    序列清掉、tex_image_key 回 None
+/// ③ 软解失败回退负缓存：raw_soft_route_of 对该条目返回 None（归视频类）
+#[test]
+fn raw_soft_route_is_modal() {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let uniq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("ui_rawroute_{}_{}", std::process::id(), uniq));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // 64×48 nv12 三帧（整除校验通过；分辨率靠文件名内嵌 WxH 兜底——默认
+    // *.nv12 预设宽高为 0）+ 一张 jpg
+    std::fs::write(root.join("a_64x48.nv12"), vec![128u8; 64 * 48 * 3 / 2 * 3]).unwrap();
+    std::fs::write(root.join("b.jpg"), b"i").unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.cache.dir = root.join("cache").to_string_lossy().into_owned();
+    assert!(cfg.isp.raw_pipe, "默认总开关开");
+    let mut app = App::new_for_test(cfg);
+
+    // 打开目录（真实 spawn_open 线程）
+    app.open_path(root.clone());
+    let super::OpenJob { rx, .. } = app.open_job.take().expect("open_job 应已建立");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (vfs, entries, id) = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(super::OpenMsg::Progress { .. }) => continue,
+            Ok(super::OpenMsg::Done { vfs, id, entries, .. }) => break (vfs, entries, id),
+            Ok(super::OpenMsg::NeedPw { .. }) => panic!("目录打开不应要求密码"),
+            Ok(super::OpenMsg::Failed(e)) => panic!("目录打开失败: {e}"),
+            Err(e) => panic!("打开线程消息异常: {e}"),
+        }
+    };
+    assert_eq!(app.apply_open_done(root.clone(), None, vfs, id, entries, None, None, false), None);
+    let raw_idx = app.archive.as_ref().unwrap().entries.iter().position(|e| e.name == "a_64x48.nv12").expect("nv12 应被收集");
+    let jpg_idx = app.archive.as_ref().unwrap().entries.iter().position(|e| e.name == "b.jpg").unwrap();
+
+    // ① 路由判定真源：raw 命中软解路由；jpg 不命中（非 raw）
+    let rl = app.raw_soft_route_of(raw_idx).expect("默认 raw_pipe + nv12 + 小尺寸应命中软解路由");
+    assert_eq!((rl.w, rl.h), (64, 48));
+    assert!(app.raw_soft_route_of(jpg_idx).is_none());
+    // 分类：raw 与 jpg 同归图片类（路由即模态）
+    assert!(app.entry_is_image_kind(raw_idx) && app.entry_is_image_kind(jpg_idx));
+    // 两个条目都在图片标签页（当前标签页自动切到图片——无视频类条目）
+    app.list_tab = super::ListTab::Image;
+    app.rebuild_view();
+    assert_eq!(app.list_counts, (0, 2), "图片页 2 项（含 raw），视频页 0 项");
+    assert_eq!(app.archive.as_ref().unwrap().view.len(), 2);
+    // 同类跳转序列：raw 与 jpg 互为邻居（同图片类）
+    app.playing = Some(raw_idx);
+    app.play_adjacent(1, false);
+    assert_eq!(app.playing, Some(jpg_idx), "raw 的下一个 = jpg（同图片类序列）");
+
+    // play(raw)：走软解序列——无需 mpv（测试无 GL 也不报错）
+    app.play(raw_idx);
+    assert!(app.error.is_none(), "软解路径不依赖播放器: {:?}", app.error);
+    let key = (id, raw_idx);
+    assert_eq!(app.tex_image_key(), Some(key), "raw 归图片域");
+    assert!(app.playing_is_image());
+    assert!(!app.is_video_playing(), "图片域不显示 seekbar/音量组");
+    assert_eq!(app.img.raw_cursor(key), Some((0, 3)), "游标 0 / 共 3 帧");
+    assert!(app.img.is_pending(key), "游标帧在途");
+    // 产物就绪（自旋 poll_img：读线程 + 解码 worker 毫秒级）
+    let t0 = std::time::Instant::now();
+    while !app.img.has(key) {
+        app.poll_img();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "软解就绪超时");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(app.img.histogram(key).is_some(), "直方图随帧同源");
+    // ←/→ 帧步进：游标 +1（多帧序列消费按键）
+    assert!(app.raw_frame_step(1));
+    assert_eq!(app.img.raw_cursor(key), Some((1, 3)));
+    // 单帧序列 / 非 raw 不消费：jpg 条目 raw_frame_step 返回 false
+    app.playing = Some(jpg_idx);
+    assert!(!app.raw_frame_step(1), "非 raw 条目按键失效");
+
+    // ② raw_pipe 热重载关：rebuild_view 把 raw 归回视频页；replay 走 mpv
+    app.playing = Some(raw_idx);
+    app.cfg.isp.raw_pipe = false;
+    app.rebuild_view();
+    assert!(!app.entry_is_image_kind(raw_idx), "关算法 raw 回视频类");
+    assert!(app.raw_soft_route_of(raw_idx).is_none());
+    assert_eq!(app.list_counts, (1, 1), "视频页 1（raw）/ 图片页 1（jpg）");
+    app.replay_current();
+    // mpv 分支：测试无 GL → ensure_player 报错；但序列必须已清、模态切回视频
+    assert!(app.img.raw_cursor(key).is_none(), "回 mpv 时序列清掉");
+    assert_eq!(app.tex_image_key(), None, "不再判图片域");
+    assert!(!app.playing_is_image(), "模态随路由切回视频");
+    assert!(app.error.is_some(), "测试环境无 GL：mpv 装载报错是预期");
+
+    // ③ 负缓存：开回 raw_pipe 但标记曾回退 → 路由判 None（归视频类）
+    app.cfg.isp.raw_pipe = true;
+    app.img_fallback.insert(key);
+    assert!(app.raw_soft_route_of(raw_idx).is_none(), "回退过的条目不再软解");
+    assert!(!app.entry_is_image_kind(raw_idx));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 预取链（当前张 → +1 → -1）：候选全部以 Prefetch 类 request 直接提交

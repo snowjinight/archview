@@ -18,6 +18,7 @@
 //!   ```text
 //!   Rgb8 ─→ [csc rgb→yuv444] ─→ [denoise] ─→ [sharpen] ─→ [csc yuv444→rgb8]
 //!        ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ Rgb8
+//!   Bayer16 ─→ [blc] ─→ [awb] ─→ [wbc] ─→ [demosaic] ─→ （接入上行 Rgb8 链）
 //!   ```
 //! - **两次放大编排**（UI 层职责，算法层提供 [`Tier`]）：imgview 基础档
 //!   `Tier::Base` 跑 csc→denoise→sharpen→csc→resize(×ppp)；full 档
@@ -35,7 +36,10 @@ pub mod plane;
 pub mod rgb;
 pub mod yuv444;
 
-pub use bayer::Demosaic;
+pub use bayer::awb::{Awb, AwbConfig};
+pub use bayer::black_level::{BlackLevel, BlackLevelConfig};
+pub use bayer::demosaic::{Demosaic, DemosaicConfig};
+pub use bayer::wbc::{Wbc, WbcConfig};
 pub use plane::{PixelData, PixelFormat, Plane};
 pub use rgb::antiring::{Antiring, AntiringConfig};
 pub use rgb::ccm::{Ccm, CcmConfig};
@@ -48,7 +52,10 @@ pub use yuv444::sharpen::{set_dump_dir, Sharpen, SharpenConfig};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// 去马赛克算法（预设级 `[raw.demux.isp] demosaic`）
+/// 去马赛克算法（`[isp.demosaic] algo`）：config 值 "bilinear" / "gradient"
+///（大小写不敏感）。**空串 / 非法值回退 gradient**（非法值由
+/// `IspConfig::validate` 加载期 WARN，与 denoise.algo 同口径：配置错误
+/// 不阻断整份 config 加载）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DemosaicAlgo {
     /// 双线性：占位 / 对照（每相位 1/d² 加权邻点）
@@ -66,31 +73,6 @@ impl DemosaicAlgo {
             "gradient" => (Self::Gradient, true),
             _ => (Self::Gradient, false),
         }
-    }
-}
-
-/// 预设级 Bayer 域参数（`[raw.demux.isp]`，§23.6.1）：传感器物理参数，
-/// 每条 raw 预设独立。本阶段只有 demosaic 算法选择；black_level /
-/// white_level / wb 阶段 3 加字段。随 [`Frame::raw_isp`] 注入
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RawIspParams {
-    pub demosaic: DemosaicAlgo,
-}
-
-impl Default for RawIspParams {
-    fn default() -> Self {
-        Self { demosaic: DemosaicAlgo::Gradient }
-    }
-}
-
-impl RawIspParams {
-    /// 影响像素的字段哈希（§23.9）
-    pub fn hash_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.demosaic.hash(&mut h);
-        h.finish()
     }
 }
 
@@ -122,6 +104,7 @@ impl DenoiseAlgo {
 #[serde(default)]
 pub struct DenoiseConfig {
     /// 站 bypass（true = 不登记进 pipe，直通；与其它站同一语义）
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub bypass: bool,
     /// 算法选择："guided"（默认）/"bilateral"；非法回退导向 + WARN
     #[serde(rename = "algo")]
@@ -154,7 +137,13 @@ impl DenoiseConfig {
 }
 
 /// ISP 算法层总 config（`[isp]` 节）：子节 = 算法站。imgview 与 raw 软解
-/// 共用同一份。所有影响像素的字段参与 [`hash_key`]（§23.9 缓存键）
+/// 共用同一份。所有影响像素的字段参与 [`hash_key`]（§23.9 缓存键）。
+///
+/// Bayer 域四站（demosaic / blc / awb / wbc）是 isp 层标准算法模块（用户
+/// 决议 2026-12-02），与 denoise / sharpen 平级、各自独立 config struct
+/// 定义在站文件里；**与 `[[raw.demux]]` 预设无关**——预设只管容器解析
+/// （pixfmt / 宽高 / fps / bit_shift），不承载任何算法参数。四站只在
+/// Bayer16 入口的 pipe 里消费，imgview 图片路径不经过
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IspConfig {
@@ -163,7 +152,16 @@ pub struct IspConfig {
     /// 直读）——用户切换 ISP on/off 对比效果的总闸；true = 命中预设 &&
     /// soft_decodable && ≤ raw_max_pixels 的 RAW 走软解（Tier::Raw）。
     /// imgview 图片路径不受此键影响
+    #[serde(deserialize_with = "crate::config::de_bool")]
     pub raw_pipe: bool,
+    /// 去马赛克站 `[isp.demosaic]`
+    pub demosaic: DemosaicConfig,
+    /// 黑电平站 `[isp.blc]`
+    pub blc: BlackLevelConfig,
+    /// 自动白平衡站 `[isp.awb]`
+    pub awb: AwbConfig,
+    /// 白平衡校正站 `[isp.wbc]`
+    pub wbc: WbcConfig,
     pub sharpen: SharpenConfig,
     pub denoise: DenoiseConfig,
     pub antiring: AntiringConfig,
@@ -176,6 +174,10 @@ impl Default for IspConfig {
     fn default() -> Self {
         Self {
             raw_pipe: true,
+            demosaic: DemosaicConfig::default(),
+            blc: BlackLevelConfig::default(),
+            awb: AwbConfig::default(),
+            wbc: WbcConfig::default(),
             sharpen: SharpenConfig::default(),
             denoise: DenoiseConfig::default(),
             antiring: AntiringConfig::default(),
@@ -188,9 +190,14 @@ impl Default for IspConfig {
 impl IspConfig {
     /// 全关档（零增强 / 测试用）：各增强站显式 bypass；转域站（csc）无
     /// config、按入口自动启用；resize 按档位登记（尺寸编排不受开关控制，
-    /// [`Tier::Raw`] 除外）
+    /// [`Tier::Raw`] 除外）。Bayer 域四站保留登记：demosaic 转域必需、
+    /// blc / wbc 默认即恒等（0 / 1.0，便于 BLC 推荐日志与 WBC 边车透传）
     pub const OFF: Self = Self {
         raw_pipe: false,
+        demosaic: DemosaicConfig { bypass: false, algo_str: String::new() },
+        blc: BlackLevelConfig { bypass: false, black_level: 0 },
+        awb: AwbConfig { bypass: true },
+        wbc: WbcConfig { bypass: false, rgain: 1.0, bgain: 1.0 },
         sharpen: SharpenConfig::OFF,
         denoise: DenoiseConfig {
             bypass: true,
@@ -235,6 +242,10 @@ impl IspConfig {
         self.denoise.guided_radius.hash(&mut h);
         self.antiring.bypass.hash(&mut h);
         self.ccm.hash_key().hash(&mut h);
+        self.demosaic.hash_key().hash(&mut h);
+        self.blc.hash_key().hash(&mut h);
+        self.awb.hash_key().hash(&mut h);
+        self.wbc.hash_key().hash(&mut h);
         h.finish()
     }
 
@@ -244,6 +255,12 @@ impl IspConfig {
         let mut v = Vec::new();
         if let Some(w) = self.sharpen.validate() {
             v.push(w);
+        }
+        if !self.demosaic.bypass && !DemosaicAlgo::parse(&self.demosaic.algo_str).1 {
+            v.push(format!(
+                "[isp.demosaic] algo = {:?} 无效（仅 bilinear/gradient），回退 gradient",
+                self.demosaic.algo_str
+            ));
         }
         if !self.denoise.bypass && !DenoiseAlgo::parse(&self.denoise.algo_str).1 {
             v.push(format!(
@@ -288,9 +305,15 @@ pub struct Frame {
     pub resize: Option<ResizeSpec>,
     /// per-file 对比度 LUT（W/S 快捷键；None = 不调 → contrast 站 skip）
     pub contrast_lut: Option<[u8; 256]>,
-    /// 预设级 Bayer 域参数（bayer::demosaic 站读；None = 默认值）。
-    ///   imgview 图片路径不填（无 Bayer 入口）
-    pub raw_isp: Option<RawIspParams>,
+    /// black_level 站产出：实际施加的 BLC `[Gr, R, B, Gb]`（存储原值单位；
+    /// None = 未配置 black_level，不扣）
+    pub black_level: Option<[u32; 4]>,
+    /// black_level 站产出：全帧 1% 分位估计（Pipe::run 拼进 INFO 推荐给用户）
+    pub blc_estimate: Option<[u32; 4]>,
+    /// awb 站产出 → wbc 站消费：灰世界逐帧增益 `[r, g, b]`（f32；None = AWB 关）
+    pub awb_gains: Option<[f32; 3]>,
+    /// wbc 站产出：最终施加增益 Q16 定点 `[R, G, B]`（65536 = ×1）
+    pub wb_gains: Option<[u32; 3]>,
 }
 
 impl Frame {
@@ -301,7 +324,10 @@ impl Frame {
             pre_resize: None,
             resize: None,
             contrast_lut: None,
-            raw_isp: None,
+            black_level: None,
+            blc_estimate: None,
+            awb_gains: None,
+            wb_gains: None,
         }
     }
 
@@ -309,6 +335,8 @@ impl Frame {
         self.px.format()
     }
 
+    /// 当前帧尺寸（pipe API 通用访问器，算法站按需取用）
+    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         self.px.size()
     }
@@ -343,6 +371,8 @@ pub struct Pipe {
     exit: PixelFormat,
     tier: Tier,
     stages: Arc<[Box<dyn Stage>]>,
+    /// build 期被 bypass 的站名（日志用：pipe 每次运行报一次全站去留）
+    bypassed: Arc<[&'static str]>,
 }
 
 impl std::fmt::Debug for Pipe {
@@ -364,6 +394,8 @@ impl Pipe {
         self.stages.is_empty()
     }
 
+    /// 过滤后站数（通用访问器）
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.stages.len()
     }
@@ -372,17 +404,55 @@ impl Pipe {
         self.stages.iter().map(|s| s.name()).collect()
     }
 
+    /// build 期 bypass 的站名（日志 / 测试快照用）
+    pub fn bypassed(&self) -> &[&'static str] {
+        &self.bypassed
+    }
+
+    /// pipe 装配档位（调用方按档位解释输出，通用访问器）
+    #[allow(dead_code)]
     pub fn tier(&self) -> Tier {
         self.tier
     }
 
     /// 顺序执行：每站先查运行期 skip（含边车数据依赖），格式不符 = 组装
     /// 缺陷（debug_assert + Err 双保险）。调用方在 `frame.resize` /
-    /// `frame.contrast_lut` 填好调用上下文后传入
+    /// `frame.contrast_lut` 填好调用上下文后传入。
+    ///
+    /// **日志口径（用户决议 2026-12-02）**：每次运行 INFO 一行报全站去留
+    /// （登记 / build 期 bypass / run 期 skip），每个登记站执行完 INFO 一行
+    /// 耗时；站内细节 DEBUG。raw 软解逐帧翻页时每帧一组——用户要的是
+    /// "看日志知道每个模块有没有跑、花了多久"
     pub fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
         debug_assert_eq!(frame.format(), self.entry, "入口格式不符");
+        let t_all = std::time::Instant::now();
+        // 第一趟：只判 skip，不执行（日志先把全站去留一次报全）
+        let skipped: Vec<&'static str> = self
+            .stages
+            .iter()
+            .filter(|s| s.skip(frame))
+            .map(|s| s.name())
+            .collect();
+        let active: Vec<&'static str> = self
+            .stages
+            .iter()
+            .map(|s| s.name())
+            .filter(|n| !skipped.contains(n))
+            .collect();
+        tracing::info!(
+            "[isp] {:?}→{:?} {:?} {}×{}：登记 [{}]{}{}",
+            self.entry,
+            self.exit,
+            self.tier,
+            frame.size().0,
+            frame.size().1,
+            active.join(" → "),
+            if skipped.is_empty() { String::new() } else { format!(" ｜ run 期 skip [{}]", skipped.join(", ")) },
+            if self.bypassed.is_empty() { String::new() } else { format!(" ｜ bypass [{}]", self.bypassed.join(", ")) },
+        );
         for s in self.stages.iter() {
             if s.skip(frame) {
+                tracing::debug!("[isp]   {} skip（前级数据缺失）", s.name());
                 continue;
             }
             if frame.format() != s.input() {
@@ -393,11 +463,47 @@ impl Pipe {
                     frame.format()
                 ));
             }
+            let t = std::time::Instant::now();
             s.run(frame, cfg)?;
+            let us = t.elapsed().as_micros();
+            tracing::info!(
+                "[isp]   {} {:.1}ms{}",
+                s.name(),
+                us as f64 / 1000.0,
+                stage_detail(s.name(), frame, cfg),
+            );
             debug_assert_eq!(frame.format(), s.output(), "站 {} 输出格式声明不符", s.name());
         }
+        tracing::info!("[isp]   合计 {:.1}ms", t_all.elapsed().as_secs_f64() * 1000.0);
         debug_assert_eq!(frame.format(), self.exit, "出口格式不符");
         Ok(())
+    }
+}
+
+/// 站产出的边车摘录（拼进该站 INFO 行，省一行单独 debug）
+fn stage_detail(name: &str, frame: &Frame, cfg: &IspConfig) -> String {
+    match name {
+        "bayer::black_level" => {
+            let est = frame
+                .blc_estimate
+                .map(|e| format!("Gr/R/B/Gb={}/{}/{}/{}", e[0], e[1], e[2], e[3]))
+                .unwrap_or_default();
+            if cfg.blc.black_level == 0 {
+                format!("  BLC 未配置（不扣），估计 {est}——推荐填入 [isp.blc] black_level")
+            } else {
+                format!("  BLC 扣 {} 估计 {est}", cfg.blc.black_level)
+            }
+        }
+        "bayer::awb" => frame
+            .awb_gains
+            .map(|g| format!("  AWB rgain={:.3} bgain={:.3}", g[0], g[2]))
+            .unwrap_or_default(),
+        "bayer::wbc" => frame
+            .wb_gains
+            .map(|g| format!("  rgain={:.3} bgain={:.3}", g[0] as f64 / 65536.0, g[2] as f64 / 65536.0))
+            .unwrap_or_default(),
+        "bayer::demosaic" => format!("  {:#?}", cfg.demosaic.algo()),
+        _ => String::new(),
     }
 }
 
@@ -405,19 +511,26 @@ impl Pipe {
 /// entry→exit 路径上的站并过滤 build 期 bypass 站。四入口：
 ///
 /// ```text
-/// Bayer16 ─→ [demosaic] ──────────────────────────→ Rgb8 ─┐
-/// Rgb8 ──────────────────────────────────────────────────→ ─┤
-///                                                          │ (yuv 算法要跑才转)
-/// Yuv420 ─→ [up420→444] ────────────────────────→ Yuv444 ←─┤
-/// Yuv400 ─→ [up400→444] ────────────────────────→ Yuv444   │
-///                                                          ▼
+/// Bayer16 ─→ [black_level] ─→ [awb] ─→ [wbc] ─→ [demosaic] ──→ Rgb8 ─┐
+/// Rgb8 ──────────────────────────────────────────────────────────→ ─┤
+///                                                                   │ (yuv 算法要跑才转)
+/// Yuv420 ─→ [up420→444] ─────────────────────────────────→ Yuv444 ←─┤
+/// Yuv400 ─→ [up400→444] ─────────────────────────────────→ Yuv444   │
+///                                                                   ▼
 ///                   Yuv444 ─→ [denoise] ─→ [sharpen] ─→ [csc: yuv444→rgb8]
-///                                                          │
+///                                                                   │
 ///                   Rgb8 ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ Rgb8（出口）
 /// ```
 ///
-/// 结构站（demosaic / up420 / up400）恒登记——"能显示的前提"，无 config；
-/// 增强站按 `[isp.*]` bypass 独立过滤
+/// Bayer 入口四站在 Bayer16 域**原地改写或只产边车**，顺序固定：先扣黑
+/// 电平（AWB 的灰世界统计必须在扣完 OB 的数据上算，否则底噪被当成"灰色"
+/// 拉低增益），再 AWB 统计增益，再 WBC 施加（23.6.3），最后 demosaic 转域。
+/// 四站都是 `[isp.blc]` / `[isp.awb]` / `[isp.wbc]` / `[isp.demosaic]` 标准
+/// 算法模块，build 期 `bypass` 过滤（AWB 登记时 WBC 强制登记——边车要有
+/// 消费者）；demosaic `bypass = true` 时 build 报错（Bayer16 入口不插值无法
+/// 出 Rgb8；对照效果切 algo）。
+/// up420 / up400 结构站恒登记；增强站按 `[isp.*]` bypass 独立过滤，
+/// 被过滤的站名进 [`Pipe::bypassed`] 供日志
 pub fn build_pipe(
     entry: PixelFormat,
     exit: PixelFormat,
@@ -430,13 +543,34 @@ pub fn build_pipe(
         }
         stages.push(s);
     }
+    // 登记或记 bypass（增强站统一入口）
+    fn gate(
+        stages: &mut Vec<Box<dyn Stage>>,
+        bypassed: &mut Vec<&'static str>,
+        s: Box<dyn Stage>,
+        cfg: &IspConfig,
+        tier: Tier,
+    ) {
+        if s.bypass(cfg, tier) {
+            bypassed.push(s.name());
+        } else {
+            push(stages, s);
+        }
+    }
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
+    let mut bypassed: Vec<&'static str> = Vec::new();
     // ---- 入口转域：四种 dump 格式各自的结构站 ----
     let mut cur = entry;
     match entry {
         PixelFormat::Rgb8 | PixelFormat::Yuv444 => {}
         PixelFormat::Bayer16 => {
-            push(&mut stages, Box::new(Demosaic));
+            gate(&mut stages, &mut bypassed, Box::new(BlackLevel), cfg, tier);
+            gate(&mut stages, &mut bypassed, Box::new(Awb), cfg, tier);
+            gate(&mut stages, &mut bypassed, Box::new(Wbc), cfg, tier);
+            gate(&mut stages, &mut bypassed, Box::new(Demosaic), cfg, tier);
+            if cfg.demosaic.bypass {
+                return Err("[isp.demosaic] bypass = true：Bayer16 入口没有去马赛克站无法转到 Rgb8，该站不能 bypass（对照效果请切 algo = \"bilinear\"）".into());
+            }
             cur = PixelFormat::Rgb8;
         }
         PixelFormat::Yuv420 => {
@@ -462,15 +596,11 @@ pub fn build_pipe(
         cur = PixelFormat::Yuv444;
     }
     if cur == PixelFormat::Yuv444 {
-        if !denoise.bypass(cfg, tier) {
-            push(&mut stages, denoise);
-        }
-        if !sharpen.bypass(cfg, tier) {
-            push(&mut stages, sharpen);
-        }
+        gate(&mut stages, &mut bypassed, denoise, cfg, tier);
+        gate(&mut stages, &mut bypassed, sharpen, cfg, tier);
     }
     if exit == PixelFormat::Yuv444 {
-        return Ok(Pipe { entry, exit, tier, stages: stages.into() });
+        return Ok(Pipe { entry, exit, tier, stages: stages.into(), bypassed: bypassed.into() });
     }
     if cur == PixelFormat::Yuv444 {
         push(&mut stages, Box::new(csc::yuv444_to_rgb8::Yuv444ToRgb8));
@@ -482,11 +612,9 @@ pub fn build_pipe(
         Box::new(Antiring),
         Box::new(Contrast),
     ] {
-        if !s.bypass(cfg, tier) {
-            push(&mut stages, s);
-        }
+        gate(&mut stages, &mut bypassed, s, cfg, tier);
     }
-    Ok(Pipe { entry, exit, tier, stages: stages.into() })
+    Ok(Pipe { entry, exit, tier, stages: stages.into(), bypassed: bypassed.into() })
 }
 
 #[cfg(test)]
@@ -577,11 +705,32 @@ mod tests {
             ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen"]
         );
         // ---- 阶段 1：Bayer16 / Yuv420 / Yuv400 入口（Raw 档）----
-        // Bayer16：demosaic → Rgb8 汇合点 → 正 CSC → denoise/sharpen → 逆 CSC
+        // Bayer16 默认（AWB bypass）：blc → wbc → demosaic → Rgb8 汇合点 → 正 CSC
+        // → denoise/sharpen → 逆 CSC；AWB 进 bypassed
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap();
         assert_eq!(
-            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
-            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+            p.names(),
+            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
         );
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
+        // AWB 开（bypass=false）：awb 登记、WBC 消费边车
+        let mut awb_on = on();
+        awb_on.awb.bypass = false;
+        assert_eq!(
+            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &awb_on, Tier::Raw).unwrap().names(),
+            ["bayer::black_level", "bayer::awb", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+        );
+        // WBC 显式 bypass 但 AWB 开：WBC 强制登记（边车要有消费者）
+        let mut wbc_off = awb_on.clone();
+        wbc_off.wbc.bypass = true;
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &wbc_off, Tier::Raw).unwrap();
+        assert!(p.names().contains(&"bayer::wbc") && !p.bypassed().contains(&"bayer::wbc"));
+        // BLC 显式 bypass：不登记、不算估计
+        let mut blc_off = on();
+        blc_off.blc.bypass = true;
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &blc_off, Tier::Raw).unwrap();
+        assert!(!p.names().contains(&"bayer::black_level"));
+        assert!(p.bypassed().contains(&"bayer::black_level"));
         // Yuv420 / Yuv400：上采样后已在 Yuv444 域，直接进 denoise（省一次正 CSC）
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
@@ -591,11 +740,11 @@ mod tests {
             build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
             ["csc::up400→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
         );
-        // 全关：结构站恒登记（能显示的前提），增强站全无
-        assert_eq!(
-            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
-            ["bayer::demosaic"]
-        );
+        // 全关：结构站恒登记（能显示的前提），增强站全无——bypass 站名进
+        // bypassed（denoise/sharpen 在 Rgb8 汇合点因无 Y 域算法根本不在路径上）
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
+        assert_eq!(p.names(), ["bayer::black_level", "bayer::wbc", "bayer::demosaic"]);
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
             ["csc::up420→444", "csc::yuv444→rgb8"]
@@ -607,7 +756,7 @@ mod tests {
         // Yuv444 出口：Bayer 经 demosaic + 正 CSC 至 sharpen 止；Yuv420 经 up 止
         assert_eq!(
             build_pipe(PixelFormat::Bayer16, PixelFormat::Yuv444, &on(), Tier::Raw).unwrap().names(),
-            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen"]
+            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen"]
         );
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Yuv444, &IspConfig::OFF, Tier::Raw).unwrap().names(),
@@ -616,7 +765,7 @@ mod tests {
         // Full 档：Bayer 入口完整链含 resize + antiring
         assert_eq!(
             build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Full).unwrap().names(),
-            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
+            ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
         );
     }
 
@@ -754,6 +903,13 @@ mod tests {
             |p: &mut IspConfig| p.ccm.bypass = false,
             |p: &mut IspConfig| p.ccm.matrix[1][1] = 1.05,
             |p: &mut IspConfig| p.ccm.offset[0] = 2.0,
+            |p: &mut IspConfig| p.blc.bypass = true,
+            |p: &mut IspConfig| p.blc.black_level = 60,
+            |p: &mut IspConfig| p.awb.bypass = false,
+            |p: &mut IspConfig| p.wbc.bypass = true,
+            |p: &mut IspConfig| p.wbc.rgain = 1.5,
+            |p: &mut IspConfig| p.wbc.bgain = 1.5,
+            |p: &mut IspConfig| p.demosaic.algo_str = "bilinear".into(),
         ] {
             let mut p = base.clone();
             mutate(&mut p);
@@ -783,21 +939,35 @@ mod tests {
         assert_eq!(v.len(), 2, "{v:?}");
     }
 
-    /// RawIspParams 哈希敏感 + DemosaicAlgo 解析回退
+    /// DemosaicAlgo 解析回退 + `[isp.*]` Bayer 域四站哈希敏感（全字段）
     #[test]
-    fn raw_isp_哈希与解析() {
+    fn demosaic_解析与bayer哈希() {
         assert_eq!(DemosaicAlgo::parse("gradient"), (DemosaicAlgo::Gradient, true));
         assert_eq!(DemosaicAlgo::parse(" BILINEAR "), (DemosaicAlgo::Bilinear, true));
         assert_eq!(DemosaicAlgo::parse("malvar"), (DemosaicAlgo::Gradient, false));
-        let a = RawIspParams::default();
-        let mut b = a.clone();
-        b.demosaic = DemosaicAlgo::Bilinear;
-        assert_ne!(a.hash_key(), b.hash_key());
-        assert_eq!(a.hash_key(), RawIspParams::default().hash_key());
+        assert_eq!(DemosaicAlgo::parse(""), (DemosaicAlgo::Gradient, false));
+        let base = IspConfig::default();
+        assert_eq!(base.hash_key(), IspConfig::default().hash_key());
+        let mut c = base.clone();
+        c.demosaic.algo_str = "bilinear".into();
+        assert_ne!(c.hash_key(), base.hash_key(), "demosaic algo 应进哈希");
+        let mut c = base.clone();
+        c.blc.black_level = 60;
+        assert_ne!(c.hash_key(), base.hash_key(), "blc 应进哈希");
+        let mut c = base.clone();
+        c.awb.bypass = false;
+        assert_ne!(c.hash_key(), base.hash_key(), "awb 应进哈希");
+        let mut c = base.clone();
+        c.wbc.rgain = 1.41;
+        assert_ne!(c.hash_key(), base.hash_key(), "wbc rgain 应进哈希");
+        let mut c = base.clone();
+        c.wbc.bgain = 1.65;
+        assert_ne!(c.hash_key(), base.hash_key(), "wbc bgain 应进哈希");
     }
 
     /// 阶段 1 端到端：Bayer16 / Yuv420 / Yuv400 入口经 pipe 出 Rgb8，
-    /// 全关配置下结构站直通语义正确（平坦场 → 恒灰、尺寸不变）
+    /// 全关配置下结构站直通语义正确（平坦场 → 恒灰、尺寸不变）。
+    /// `IspConfig::OFF` 下 BLC 不扣（black_level 0）/ AWB bypass / WBC 恒等即直通
     #[test]
     fn run_四入口端到端() {
         use crate::isp::plane::{Bayer16, Cfa, Plane, Yuv400, Yuv420};
@@ -809,6 +979,9 @@ mod tests {
         let out = f.take_px().into_rgb8().unwrap();
         assert_eq!((out.w, out.h), (16, 16));
         assert!(out.data.chunks_exact(3).all(|c| c == [125, 125, 125]));
+        // 默认：BLC 不扣（black_level None）、AWB 关（awb_gains None）、WBC 恒等边车
+        assert!(f.black_level.is_none() && f.blc_estimate.is_some() && f.awb_gains.is_none());
+        assert_eq!(f.wb_gains, Some([65536, 65536, 65536]));
         // Yuv420 中性灰 (128,128,128) → 128 灰（经 up420 + 逆 CSC）
         let y = Yuv420 {
             w: 8,
@@ -832,5 +1005,82 @@ mod tests {
             let v = (i * 17) as u8;
             assert_eq!(out.px(i), [v, v, v]);
         }
+    }
+
+    /// bayer 全链路：模拟 cmodel dump——四相位底噪 ~60、通道均值 R=788
+    /// G=1108 B=672，叠确定性噪声。三场景（`[isp.blc]` / `[isp.awb]` /
+    /// `[isp.wbc]` 子节驱动，pipe 按场景重建——bypass 是 build 期判定）：
+    /// ① 默认（BLC 不扣 / AWB bypass / 增益恒等）：像素直通出偏绿（R<G>B），
+    ///    `blc_estimate` 给推荐值，`wb_gains` 恒等；
+    /// ② `[isp.awb] bypass = false`：AWB 灰世界接管 WBC（用户 rgain/bgain=9
+    ///    被忽略），RGB 中性（三通道均值差 ≤ 2/255）；
+    /// ③ 手动 BLC + 手动 WBC：配置值直接作用（60 扣、1.405/1.663 拉中性）
+    #[test]
+    fn run_bayer_黑电平与白平衡链路() {
+        use crate::isp::plane::{Bayer16, Cfa, Plane};
+        let (w, h) = (64u32, 64u32);
+        // PxType: Gr R B Gb。信号 = 底噪 + 通道响应（与真实 dump 四相位均值同比例）
+        let signal = [1044u32, 728, 610, 1042];
+        let noise = [64u32, 60, 62, 64];
+        let mk = || {
+            let mut data = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let pt = Cfa::Rggb.px_type(x as usize, y as usize) as usize;
+                    let n = ((x * 7 + y * 13) % 23) as u32;
+                    data.push((noise[pt] + signal[pt] + n) as u16);
+                }
+            }
+            Bayer16 { w, h, layout: Cfa::Rggb, bits: 12, data: Plane::new(w, h, data) }
+        };
+        let run = |c: &IspConfig| -> (Frame, (u64, u64, u64)) {
+            let pipe = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, c, Tier::Raw).unwrap();
+            let mut f = Frame::new(PixelData::Bayer16(mk()));
+            pipe.run(&mut f, c).unwrap();
+            let rgb = f.take_px().into_rgb8().unwrap();
+            let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+            for i in 0..(w * h) as usize {
+                let p = rgb.px(i);
+                r += p[0] as u64;
+                g += p[1] as u64;
+                b += p[2] as u64;
+            }
+            let n = u64::from(w * h);
+            (f, (r / n, g / n, b / n))
+        };
+        // ① 默认：不扣、不校正——偏绿；估计值进边车
+        let (f, (r, g, b)) = run(&IspConfig::default());
+        assert!(f.black_level.is_none(), "默认不扣");
+        let est = f.blc_estimate.expect("估计值应进边车");
+        for pt in 0..4 {
+            let lo = noise[pt] + signal[pt];
+            assert!(est[pt] <= lo + 22 && est[pt] + 16 > lo, "pt{pt} est={est:?} lo={lo}");
+        }
+        assert!(f.awb_gains.is_none() && f.wb_gains == Some([65536; 3]));
+        assert!(r < g && b < g, "默认应偏绿: R={r} G={g} B={b}");
+        // ② AWB 开：接管 WBC（手动 rgain/bgain=9 无效），RGB 中性
+        let mut c = IspConfig::default();
+        c.awb.bypass = false;
+        c.wbc.rgain = 9.0;
+        c.wbc.bgain = 9.0;
+        let (f, (r, g, b)) = run(&c);
+        assert!(f.awb_gains.is_none(), "边车已被 WBC 消费");
+        let gains = f.wb_gains.expect("WBC 应产边车");
+        let gr = gains[0] as f64 / 65536.0;
+        let gb = gains[2] as f64 / 65536.0;
+        // (64+1044+11)/(60+728+11) ≈ 1.405；(1119)/(673) ≈ 1.663
+        assert!((gr - 1.40).abs() < 0.03 && (gb - 1.66).abs() < 0.03, "gains {gr}/{gb}");
+        assert!(
+            r.abs_diff(g) <= 2 && b.abs_diff(g) <= 2,
+            "AWB 后 RGB 应中性: R={r} G={g} B={b}"
+        );
+        // ③ 手动 BLC + 手动 WBC：配置值直接作用
+        let mut c = IspConfig::default();
+        c.blc.black_level = 60;
+        c.wbc.rgain = 1.405;
+        c.wbc.bgain = 1.663;
+        let (f, (r, g, b)) = run(&c);
+        assert_eq!(f.black_level, Some([60; 4]));
+        assert!(r.abs_diff(g) <= 3 && b.abs_diff(g) <= 3, "手动后 RGB 应中性: R={r} G={g} B={b}");
     }
 }

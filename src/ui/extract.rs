@@ -36,6 +36,26 @@ impl App {
         crate::rawdec::raw_demux_opts(&self.cfg, name, size)
     }
 
+    /// 条目的 raw 软解路由判定（§23.7 路由即模态的唯一真源）：命中预设
+    /// && raw_pipe && 软解支持 && ≤ raw_max_pixels && 未曾回退 mpv
+    ///（img_fallback 负缓存的条目按 mpv 视频态归类）→ Some(RawLoad)；
+    /// 否则 None（非 raw / 不满足 / 已回退）。play / tex_image_key /
+    /// playing_is_image / rebuild_view / play_adjacent 全部走这里，
+    /// 分类与路由永不漂移。预设解析失败（配置错误）按 None（走 mpv 路径
+    /// 由 play 的 set_err 报错）
+    pub(super) fn raw_soft_route_of(&self, entry_idx: usize) -> Option<RawLoad> {
+        let a = self.archive.as_ref()?;
+        let e = a.entries.get(entry_idx)?;
+        if self.img_fallback.contains(&(a.id, entry_idx)) {
+            return None;
+        }
+        let rl = self
+            .raw_demux_opts(&e.name, Some(e.size))
+            .ok()?
+            .filter(|rl| crate::rawdec::raw_soft_route(&self.cfg, rl));
+        rl
+    }
+
     pub(super) fn play(&mut self, entry_idx: usize) {
         // 对比模式中任何播放动作（列表点击/翻页快捷键/退出对比回落）=
         // 退出对比回落单图模式（exit_compare 已 take 后调 play，不触发此分支）
@@ -95,6 +115,19 @@ impl App {
                 return;
             }
         };
+        // raw 软解路由（§23.7，决议 #27）：命中预设 && raw_pipe 总开关 &&
+        // 格式软解支持 && ≤ raw_max_pixels → 走 ImageService 多帧图片模型
+        //（归图片域：图片标签页 / ←/→ 翻帧 / Space 逐帧自动播放，23.8.1）。
+        // 曾软解失败回退 mpv 的条目直接走 mpv（img_fallback 负缓存）；
+        // 判定真源 raw_soft_route_of（与分类层同一函数，永不漂移）
+        if let Some(rl) = self.raw_soft_route_of(entry_idx) {
+            self.play_raw(entry_idx, rl, size);
+            return;
+        }
+        // 走 mpv：清掉可能残留的软解序列（raw_pipe 热重载关 / 阈值变小 /
+        // 回退后重播）——否则 tex_image_key 仍判图片域、mpv 画面被占位遮挡。
+        // 单图态同一时刻只有一个 raw 序列在显示，整表清掉无副作用
+        self.img.retain_raw_seqs(&[]);
         // 视频路径需要播放器，先就绪
         if !self.ensure_player() {
             return;
@@ -187,16 +220,107 @@ impl App {
 
     /// 当前纹理图片的 key (archive_id, playing)。无包/未播放/当前条目
     /// 非纹理图（视频、开关关闭、曾解码失败回退 mpv）= None。nav/panels
-    /// 判定图片模式与 poll_img 匹配失败回退共用
+    /// 判定图片模式与 poll_img 匹配失败回退共用。
+    /// raw 软解序列（路由即模态，§23.7）：命中即为图片域——判定不重走
+    /// 预设解析（play 时已决定），查 ImageService 序列表 + 路由条件
+    ///（raw_pipe 关 / 阈值变化后 replay 会把序列清掉，此处自然回 None）
     pub(super) fn tex_image_key(&self) -> Option<ImgKey> {
         let arch = self.archive.as_ref()?;
         let i = self.playing?;
         let key = (arch.id, i);
-        // 回退过的条目不再走纹理：否则 mpv 画面被 image_view 的
-        // "正在解码图片…"占位永久遮挡（mpv 分支要求 img_key.is_none()）
-        (!self.img_fallback.contains(&key)
-            && crate::imgview::wants_texture(&self.cfg, &arch.entries[i].name))
-        .then_some(key)
+        if self.img_fallback.contains(&key) {
+            return None;
+        }
+        if crate::imgview::wants_texture(&self.cfg, &arch.entries[i].name) {
+            return Some(key);
+        }
+        // raw 序列：ImageService 持有序列（play_raw 登记）且路由仍成立
+        //（raw_pipe 热重载关后 replay 走 mpv 并清序列，两条件同时失效）
+        (self.img.raw_cursor(key).is_some() && self.raw_soft_route_of(i).is_some())
+            .then_some(key)
+    }
+
+    /// raw 软解序列源构造（play_raw / prefetch_images 共用）：按包形态选
+    /// 内层读源（流式 Stream / 落盘 File——后者须完整落地），帧参数由
+    /// raw_frame_info 派生（含帧数）。Err = 帧参数
+    /// 派生失败（尺寸/格式问题）；Ok(None) = 落盘未就绪
+    fn raw_seq_source(
+        &self,
+        arch: &ArchiveState,
+        entry_idx: usize,
+        rl: &RawLoad,
+        size: u64,
+    ) -> Option<std::result::Result<std::sync::Arc<crate::imgview::RawSeqInfo>, String>> {
+        let e = &arch.entries[entry_idx];
+        let inner = if arch.stream {
+            ImageSource::Stream(arch.vfs.clone(), e.clone())
+        } else {
+            let dest = cache::dest_path(&cache::cache_dir(&self.cfg), arch.id, entry_idx, &e.name);
+            match std::fs::metadata(&dest) {
+                Ok(m) if m.len() == size => ImageSource::File(dest),
+                _ => return None,
+            }
+        };
+        Some(crate::rawdec::raw_frame_info(rl, size).map(|info| {
+            std::sync::Arc::new(crate::imgview::RawSeqInfo { source: inner, info })
+        }))
+    }
+
+    /// raw 软解序列播放（§23.8 多帧图片模型，路由即模态）：登记序列到
+    /// ImageService（`ImageSource::Raw` 携带帧参数 + 内层读源），请求
+    /// 游标帧 + ±1 预取；mpv 若有画面 stop 清掉。解码失败在 poll_img
+    /// 回退 mpv（与图片同款负缓存）。`size` 用于帧数派生
+    fn play_raw(&mut self, entry_idx: usize, rl: crate::rawdec::RawLoad, size: u64) {
+        self.error = None;
+        self.notice = None;
+        let Some(a) = self.archive.as_ref() else { return };
+        let key = (a.id, entry_idx);
+        let name = a.entries[entry_idx].name.clone();
+        let built = self.raw_seq_source(a, entry_idx, &rl, size);
+        let seq = match built {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                // 帧参数派生失败 = 配置/尺寸问题，走 set_err（与
+                // raw_demux_opts 校验失败同口径），不进 mpv
+                self.set_err(e);
+                return;
+            }
+            // 非流式且文件未落地：不能读半截文件——改走解压会话，落地后
+            // load_extracted 按同一路由分流回软解
+            None => {
+                self.start_extract(entry_idx);
+                return;
+            }
+        };
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        // 记录解码源：W/S 对比度重放（refresh_contrast 对 raw 走重发）与
+        // 自愈（heal）取用；与图片 img_source 同一字段
+        self.img_source = Some((key, ImageSource::Raw(seq.clone()), name.clone()));
+        // 首见：request_raw 登记序列；再见（重播/翻回）：刷新元数据保留游标
+        let max_dim = self.cfg.image.image_max_dim;
+        self.img
+            .request(key, ImageSource::Raw(seq), max_dim, &name, IoClass::Decode);
+        self.playing = Some(entry_idx);
+        self.dragging = false;
+        self.img_view = ImgView::default();
+        tracing::info!("raw 软解直显: {name}（{} 帧）", self.img.raw_cursor(key).map(|(_, n)| n).unwrap_or(0));
+        self.prefetch_images();
+    }
+
+    /// raw 帧步进（←/→，统一键位模型 §23.8.1）：当前纹理 key 为多帧 raw
+    /// 序列时游标 ±1；返回是否消费（单帧/非 raw = false，调用方不再翻文件）
+    pub(super) fn raw_frame_step(&mut self, delta: i32) -> bool {
+        let Some(key) = self.tex_image_key() else { return false };
+        match self.img.raw_cursor(key) {
+            Some((_, n)) if n > 1 => {
+                self.img_view = ImgView::default();
+                self.img.raw_step(key, delta);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 每帧轮询图片解码结果：Ready 纹理已由服务上传进 LRU（绘制时查缓存，
@@ -212,6 +336,17 @@ impl App {
                 ImgEvent::Ready(key) => tracing::debug!("图片纹理就绪: {key:?}"),
                 ImgEvent::Failed(key, e) => {
                     if self.tex_image_key() == Some(*key) {
+                        // raw 软解序列：记负缓存后走 play() 重路由——
+                        // raw_soft_route_of 对负缓存键返回 None，自然落 mpv
+                        // rawvideo 分支（含 auto_bayer 探测 + bit_shift 流层
+                        // 修正），与从未软解过的 raw 同一条装载路径
+                        if self.img.raw_cursor(*key).is_some() {
+                            tracing::error!("raw 软解失败，回退 mpv 播放: {e}");
+                            self.img_fallback.insert(*key);
+                            self.img.retain_raw_seqs(&[]);
+                            self.play(key.1);
+                            continue;
+                        }
                         tracing::error!("图片解码失败，回退 mpv 播放: {e}");
                         self.img_fallback_mpv(key.1);
                     } else {
@@ -273,6 +408,19 @@ impl App {
         if self.img.has(key) || self.img.is_pending(key) {
             return;
         }
+        // raw 序列：解码源已在 play_raw 记录（Raw 变体携带帧参数 + 读源），
+        // 直接重发（request_raw 幂等 + 按游标帧 + ±1 预取）；不走下方图片
+        // 选源（raw 无"文件整读"语义）
+        if let Some((k, ImageSource::Raw(seq), name)) = self.img_source.as_ref() {
+            if *k == key {
+                let (seq, name) = (seq.clone(), name.clone());
+                let max_dim = self.cfg.image.image_max_dim;
+                tracing::warn!("当前 raw 帧不在缓存且无在途解码，补发请求: {name}");
+                self.img
+                    .request(key, ImageSource::Raw(seq), max_dim, &name, IoClass::Decode);
+            }
+            return;
+        }
         let Some(arch) = self.archive.as_ref() else {
             return;
         };
@@ -325,7 +473,8 @@ impl App {
         // 图片渲染同样生效）
         self.sync_player_contrast((archive_id, entry_idx));
         if let Some(p) = &self.player {
-            // 回退条目必为图片（raw dump 不走纹理路径），无 per-file 选项
+            // 回退条目为图片（raw 软解回退走 play() 重路由，不经此处），
+            // 无 per-file 选项
             if stream {
                 p.load(archive_id, entry_idx, "", 0);
             } else {
@@ -366,20 +515,31 @@ impl App {
             for p in [Some(pos + 1), pos.checked_sub(1)].into_iter().flatten() {
                 let Some(&i) = arch.view.get(p) else { continue };
                 let e = &arch.entries[i];
+                // 落盘完整性（非流式）：半截文件不解（图片与 raw 同规则）
+                let file_ok = || {
+                    let dest = cache::dest_path(&dir, arch.id, i, &e.name);
+                    std::fs::metadata(&dest)
+                        .map(|m| m.len() == e.size)
+                        .unwrap_or(false)
+                        .then_some(dest)
+                };
+                // raw 软解序列邻居：按同一路由判定真源预取首帧（±1 帧预取
+                // 在 request_raw 内部）；仅流式或已完整落盘
+                if let Some(rl) = self.raw_soft_route_of(i) {
+                    if let Some(Ok(seq)) = self.raw_seq_source(arch, i, &rl, e.size) {
+                        v.push(((arch.id, i), ImageSource::Raw(seq), e.name.clone()));
+                    }
+                    continue;
+                }
                 if !crate::imgview::wants_texture(&self.cfg, &e.name) {
                     continue;
                 }
                 let src = if arch.stream {
                     ImageSource::Stream(arch.vfs.clone(), e.clone())
                 } else {
-                    let dest = cache::dest_path(&dir, arch.id, i, &e.name);
-                    if std::fs::metadata(&dest)
-                        .map(|m| m.len() == e.size)
-                        .unwrap_or(false)
-                    {
-                        ImageSource::File(dest)
-                    } else {
-                        continue;
+                    match file_ok() {
+                        Some(dest) => ImageSource::File(dest),
+                        None => continue,
                     }
                 };
                 v.push(((arch.id, i), src, e.name.clone()));
@@ -1099,6 +1259,15 @@ impl App {
             self.prefetch_images();
             return;
         }
+        // raw 软解路由（§23.7）：落盘文件经同一判定真源分流到软解序列
+        //（play_raw 内部对 File 源再核落盘完整性）；负缓存 / 不满足条件
+        // 落下方 mpv 装载，并清残留序列
+        if let Some(rl) = self.raw_soft_route_of(entry_idx) {
+            let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+            self.play_raw(entry_idx, rl, size);
+            return;
+        }
+        self.img.retain_raw_seqs(&[]);
         // 落盘视频走 mpv：同流式路径清快照防隔图闪现。
         // raw dump 同样解析预设（§4.5.2）：7z/RAR 无 zvf:// 流，走解压
         // 会话落地后播放，行为与流式一致（大小用落盘文件实长校验）

@@ -505,7 +505,15 @@ impl App {
             None
         };
         if let Some(name) = &focus {
-            let want = if self.cfg.is_image_ext(name) {
+            // 归类同 rebuild_view（路由即模态）：按条目下标查同一谓词，
+            // raw 软解命中落图片页；找不到条目退回扩展名判定
+            let idx = self
+                .archive
+                .as_ref()
+                .and_then(|a| a.entries.iter().position(|e| &e.name == name));
+            let is_img = idx.map(|i| self.entry_is_image_kind(i)).unwrap_or(false)
+                || self.cfg.is_image_ext(name);
+            let want = if is_img {
                 Some(ListTab::Image)
             } else if self.cfg.is_video_ext(name) {
                 Some(ListTab::Video)
@@ -775,27 +783,36 @@ impl App {
         // （默认关 = 保持压缩包内部顺序：固态包下内部顺序 == 物理码流顺序，
         // 下游预取批恰好是物理相邻的后续文件，翻页直接命中缓存，性能最优）。
         // 注意 7-Zip 工具打的包内部本来就是字典序（实验验证：无视添加顺序
-        // 强制重排），关闭排序对这类包的显示无变化，属正常现象
-        let classified: Vec<(usize, bool)> = a
-            .disp_order
-            .iter()
-            .filter_map(|&i| {
-                let e = &a.entries[i];
-                if e.is_dir || !query.matches(&e.name) || a.deleted.contains(&i) {
-                    return None;
-                }
-                let is_video = self.cfg.is_video_ext(&e.name);
-                if !is_video && filter_active {
-                    let r = a.ratings.get(&i).copied().unwrap_or(0);
-                    let want = rating_filter.unwrap();
-                    if (want == 0 && r != 0) || (want > 0 && r < want) {
+        // 强制重排），关闭排序对这类包的显示无变化，属正常现象。
+        // 分类谓词 = 路由即模态（§23.7）：raw dump 命中软解路由归图片类
+        //（entry_is_image_kind 与 play_adjacent / playing_is_image 同一真源），
+        // 列表归类 / 标签页 / 同类跳随 config 动态变（重载即重建）
+        let classified: Vec<(usize, bool)> = {
+            let Some(a) = self.archive.as_ref() else {
+                return;
+            };
+            a.disp_order
+                .iter()
+                .filter_map(|&i| {
+                    let e = &a.entries[i];
+                    if e.is_dir || !query.matches(&e.name) || a.deleted.contains(&i) {
                         return None;
                     }
-                }
-                (is_video || self.cfg.is_image_ext(&e.name)).then_some((i, is_video))
-            })
-            .collect();
+                    let is_video = !self.entry_is_image_kind(i)
+                        && self.cfg.is_video_ext(&e.name);
+                    if !is_video && filter_active {
+                        let r = a.ratings.get(&i).copied().unwrap_or(0);
+                        let want = rating_filter.unwrap();
+                        if (want == 0 && r != 0) || (want > 0 && r < want) {
+                            return None;
+                        }
+                    }
+                    (is_video || self.entry_is_image_kind(i)).then_some((i, is_video))
+                })
+                .collect()
+        };
         let (view, kinds): (Vec<usize>, Vec<bool>) = classified.into_iter().unzip();
+        let Some(a) = &mut self.archive else { return };
         a.view = view;
 
         // 自动切标签页：当前标签页为空而另一类非空时跳过去。

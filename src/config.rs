@@ -3,11 +3,47 @@
 //! 默认文件由手写模板 DEFAULT_TOML 生成（带中文注释）；模板必须与
 //! Config::default() 逐项一致（防漂移测试 default_template_matches_config_default 钉死）。
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::PathBuf;
 use toml_edit::{DocumentMut, Table};
 
 const CONFIG_FILE: &str = "config.toml";
+
+/// bool 键的 0/1 别名反序列化（用户决议 2026-12-02）：config.toml 里所有
+/// bool 字段既可写 `true`/`false`，也可写数字 `0`/`1`（或带引号的 "0"/"1"）。
+/// 用法：字段加 `#[serde(deserialize_with = "crate::config::de_bool")]`——
+/// 须逐字段标注（serde 无容器级 bool 钩子），新 bool 字段照抄一行即可。
+/// 其它取值（2/-1/"yes"）报错：别名只认 0/1，不猜测语义
+pub(crate) fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("true/false 或 0/1")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<bool, E> {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::custom(format!("bool 别名只认 0/1，实得 {v}"))),
+            }
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<bool, E> {
+            self.visit_i64(v as i64)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<bool, E> {
+            match v {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(E::custom(format!("bool 别名只认 true/false/0/1，实得 {v:?}"))),
+            }
+        }
+    }
+    d.deserialize_any(V)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,8 +175,10 @@ pub struct CacheConfig {
     /// 解压缓存总量上限（MB）
     pub max_size_mb: u64,
     /// 退出程序时自动清空解压缓存
+    #[serde(deserialize_with = "de_bool")]
     pub clean_on_exit: bool,
     /// 切换压缩包时自动清理上一个包的解压缓存
+    #[serde(deserialize_with = "de_bool")]
     pub clean_on_switch: bool,
 }
 
@@ -193,6 +231,7 @@ pub struct PlayerConfig {
     pub volume: i64,
     /// 静音状态（唯一真相，持久化）：未播放/无播放器时也可预设，
     /// 播放器创建时与 volume 一起应用
+    #[serde(deserialize_with = "de_bool")]
     pub muted: bool,
     /// 订阅 mpv 内部日志（"no" 关闭；诊断切换延迟时可设 "v"）
     pub mpv_log_level: String,
@@ -709,6 +748,7 @@ pub use crate::isp::IspConfig;
 pub struct ImageConfig {
     /// 图片 egui 纹理直显（后台 image crate 解码 → 纹理，跳过 mpv；静图
     /// 与动图 gif 均走此链路，解码失败自动回退 mpv）
+    #[serde(deserialize_with = "de_bool")]
     pub image_texture: bool,
     /// 图片纹理 LRU 缓存张数（含当前张）：±1 相邻页预解码，翻页零等待
     pub image_cache_count: usize,
@@ -734,6 +774,7 @@ pub struct ImageConfig {
     /// （×ppp 预放大）已够用，full 档主栏与 base 档副栏锐度不一致反而
     /// 干扰判断，且逐次主栏切换触发的 full 解码是纯性能开销——故默认关，
     /// 单图模式不受此键影响（恒允许升级）
+    #[serde(deserialize_with = "de_bool")]
     pub image_compare_full_resample_enable: bool,
 }
 
@@ -760,6 +801,7 @@ pub struct UiConfig {
     /// 预览窗口内滚轮切换媒体的最小间隔秒数（防惯性/触控板连跳）
     pub wheel_switch_secs: f64,
     /// 翻到本包最后一个媒体项再往后导航时，是否询问打开同目录下一个压缩包
+    #[serde(deserialize_with = "de_bool")]
     pub ask_next_archive: bool,
     /// 文件列表是否按自然序排序（数字段按数值：1/2/10；不区分大小写）。
     /// false（默认）= 解压包（7z/RAR）保持压缩包内部顺序：固态包下内部顺序
@@ -769,6 +811,7 @@ pub struct UiConfig {
     /// 排序键为完整相对路径：同子目录条目连成一片、目录名与文件名都按
     /// 自然序排。FastSeek 包（ZIP/ISO/目录集合）不看此键，强制自然序
     /// （随机访问零解压代价，物理序无收益）
+    #[serde(deserialize_with = "de_bool")]
     pub sort_files: bool,
     /// 文件列表搜索防抖（毫秒）：停止输入该时长后才执行一次过滤重建
     /// （万级条目的大包逐键重建才有感卡顿）。0 = 不防抖，每键即时过滤
@@ -1309,6 +1352,8 @@ bit_shift = 4
 #                             # 每 u16 采样左移位数（10bit 填 6），修正
 #                             # bayer16 播放发黑；须 le 结尾格式，仅流式/
 #                             # 目录模式生效（7z/RAR 落盘不支持，设计定案）
+# 预设只管容器解析（pixfmt / 宽高 / fps / bit_shift）；去马赛克 / BLC /
+# AWB / WBC 等传感器算法参数属于全局 [isp.*] 节，不随预设走
 
 # ============ 播放器（mpv 参数） ============
 [player]
@@ -1438,23 +1483,61 @@ image_full_threshold = 2.0
 image_compare_full_resample_enable = false
 
 # ============ ISP 算法层（观感增强） ============
-# 算法层固定拓扑（doc/架构设计/23）：Rgb8 → CSC → 降噪 → 锐化 → CSC →
-# CCM → 放大 → 防振铃。每个算法站独立子节 = 独立 config struct（跳转直达
-# 站文件）；尺寸编排（预放大倍率/封顶/预算）是运行期档位上下文，不在此配置。
+# 算法层固定拓扑（doc/架构设计/23）：Bayer16 → BLC → AWB → WBC → demosaic →
+# Rgb8 → CSC → 降噪 → 锐化 → CSC → CCM → 放大 → 防振铃。每个算法站独立
+# 子节 = 独立 config struct（跳转直达站文件）；尺寸编排（预放大倍率/封顶/
+# 预算）是运行期档位上下文，不在此配置。
 # 高清档（full）解码时全链生效；基础档（翻页）只做预放大、零增强。
 # 参数热重载即时生效（已解码纹理按缓存键哈希自动陈旧、重开重解码）
+# bool 键通用：true/false 亦可写 0/1（如 bypass = 1 = bypass = true）
 
 [isp]
 
 # RAW dump 是否走 ISP 软解管线（总开关，热重载即时生效）：false = 全部
 # RAW（含 bayer）回 mpv rawvideo 现状路径（bayer 为无插值伪色直读）——
 # 切换 ISP on/off 对比效果用；true = 命中预设且软解可解码且分辨率
-# ≤ raw_max_pixels 的 RAW 走软解管线。图片路径不受此键影响
+# ≤ raw_max_pixels 的 RAW 走软解管线（归图片标签页、←/→ 翻帧、
+# Space 逐帧自动播放，见 23.8.1 统一键位模型）。图片路径不受此键影响
 raw_pipe = true
 
 # 软解分辨率上限（像素数，默认 24M）：raw 软解入口超过此值回退 mpv
-# （阶段 2 路由判据，本期仅占位）
+# （软解吞吐硬约束：24MP 一帧百 ms 级，实时播放不可达；阈值内按多帧
+# 图片逐帧翻页浏览）
 raw_max_pixels = 24000000
+
+# ---- Bayer 域四站（仅 RAW dump 软解路径经过；管线序 BLC → AWB → WBC →
+# demosaic）。传感器原始响应 G 通道通常显著高于 R/B，不做白平衡的 raw 整体
+# 偏绿；黑电平不扣则暗部发灰、对比度压缩。与 [[raw.demux]] 预设无关——
+# 预设只管容器解析，这里是全局算法参数 ----
+
+# 黑电平扣除（扣在位深归一前的存储原值单位）。sensor OB 需标定——
+# 估计不可靠（同一份数据 1% 分位 ~150~220 vs 标定值 ~60 都可能），所以
+# black_level = 0（默认）**不扣**，每帧 INFO 日志报全帧 CFA 四相位 1% 分位
+# 估计值（"BLC 未配置…推荐填入"）供参考；确认后手填进本键
+[isp.blc]
+bypass = false
+black_level = 0
+
+# 自动白平衡（灰世界：逐帧按 R/G/B 均值算 rgain/bgain）。默认 bypass——
+# 开启即**接管** [isp.wbc] 的 rgain/bgain（用户配的值无效）。大面积单色
+# 主体（草地/肤色特写）灰世界会偏，此时关掉改填手动
+[isp.awb]
+bypass = true
+
+# 白平衡校正：R 位 × rgain、B 位 × bgain、G 位不动。AWB 登记时本站强制
+# 登记（边车要有消费者），下方增益被 AWB 逐帧值替代
+[isp.wbc]
+bypass = false
+rgain = 1.0
+bgain = 1.0
+
+# 去马赛克（Bayer16 → Rgb8）。Bayer 入口恒登记：bypass = true 时装载
+# 报错（不插值无法出 RGB，对照效果请切 algo）。algo："gradient"（默认，
+# ICIP 2010 梯度导向，定点移植）/ "bilinear"（占位对照）；非法值回退
+# gradient 并 WARN
+[isp.demosaic]
+bypass = false
+algo = "gradient"
 
 # ---- unsharp 锐化（含白边抑制与 debug dump）----
 [isp.sharpen]
@@ -1638,6 +1721,10 @@ mod tests {
             "[player]",
             "[image]",
             "[isp]",
+            "[isp.blc]",
+            "[isp.awb]",
+            "[isp.wbc]",
+            "[isp.demosaic]",
             "[isp.sharpen]",
             "[isp.denoise]",
             "[isp.antiring]",
@@ -1847,6 +1934,111 @@ height = 480
         // 无命中 → None；默认五条预设不覆盖 .bin → 普通数据文件不可见
         assert!(cfg.raw_demux("note.txt").is_none());
         assert!(Config::default().raw_demux("a.bin").is_none());
+    }
+
+    /// Bayer 域四站 `[isp.blc] / [isp.awb] / [isp.wbc] / [isp.demosaic]`（与
+    /// `[[raw.demux]]` 预设无关，全局一份）：省略取默认；非法 demosaic
+    /// algo 字符串回退 gradient（validate 期 WARN，不阻断加载）；bool 0/1
+    /// 别名同样生效
+    #[test]
+    fn isp_bayer_sections_parse() {
+        // 省略全默认：BLC 不扣 / AWB 关 / 增益 1 / gradient
+        assert_eq!(Config::default().isp.blc, crate::isp::BlackLevelConfig::default());
+        assert_eq!(Config::default().isp.awb, crate::isp::AwbConfig::default());
+        assert_eq!(Config::default().isp.wbc, crate::isp::WbcConfig::default());
+        let cfg: Config = toml::from_str(
+            r#"
+[isp.blc]
+black_level = 60
+[isp.wbc]
+rgain = 1.41
+bgain = 1.65
+[isp.demosaic]
+algo = "bilinear"
+"#,
+        )
+        .unwrap();
+        // 手动 BLC + 手动 WBC + AWB 关（默认 bypass = true）+ bilinear
+        assert_eq!(cfg.isp.blc.black_level, 60);
+        assert!(!cfg.isp.blc.bypass);
+        assert_eq!((cfg.isp.wbc.rgain, cfg.isp.wbc.bgain), (1.41, 1.65));
+        assert!(cfg.isp.awb.bypass, "省略 [isp.awb] 取默认 bypass = true");
+        assert_eq!(cfg.isp.demosaic.algo_str, "bilinear");
+        assert_eq!(cfg.isp.demosaic.algo(), crate::isp::DemosaicAlgo::Bilinear);
+        // 非法 algo 字符串：解析不阻断（容错），algo() 回退 gradient；validate 报 WARN
+        let cfg2: Config = toml::from_str(
+            r#"
+[isp.demosaic]
+algo = "Malvar"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg2.isp.demosaic.algo(), crate::isp::DemosaicAlgo::Gradient);
+        assert!(cfg2.isp.validate().iter().any(|w| w.contains("isp.demosaic")), "非法 algo 应在 validate 期报 WARN: {:?}", cfg2.isp.validate());
+        // 大小写不敏感（与 denoise 同款 parse 口径）
+        let cfg3: Config = toml::from_str("[isp.demosaic]\nalgo = \"BILINEAR\"\n").unwrap();
+        assert_eq!(cfg3.isp.demosaic.algo(), crate::isp::DemosaicAlgo::Bilinear);
+        // 序列化往返
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    /// bool 键 0/1 别名（用户决议 2026-12-02）：各节 bool 字段写 0/1 与
+    /// true/false 等价；带引号 "0"/"1" 亦收；其它数字（2）报错不猜语义
+    #[test]
+    fn bool_alias_0_1() {
+        let cfg: Config = toml::from_str(
+            r#"
+[cache]
+clean_on_exit = 1
+clean_on_switch = 0
+[player]
+muted = 1
+[image]
+image_texture = 0
+image_compare_full_resample_enable = 1
+[ui]
+ask_next_archive = 0
+sort_files = 1
+[isp]
+raw_pipe = 0
+[isp.sharpen]
+bypass = 1
+dump_y = "1"
+[isp.denoise]
+bypass = 0
+[isp.antiring]
+bypass = 1
+[isp.ccm]
+bypass = 0
+[isp.blc]
+bypass = 1
+[isp.awb]
+bypass = 0
+[isp.wbc]
+bypass = 1
+[isp.demosaic]
+bypass = 0
+"#,
+        )
+        .unwrap();
+        assert!(cfg.cache.clean_on_exit && !cfg.cache.clean_on_switch);
+        assert!(cfg.player.muted);
+        assert!(!cfg.image.image_texture && cfg.image.image_compare_full_resample_enable);
+        assert!(!cfg.ui.ask_next_archive && cfg.ui.sort_files);
+        assert!(!cfg.isp.raw_pipe);
+        assert!(cfg.isp.sharpen.bypass && cfg.isp.sharpen.dump_y);
+        assert!(!cfg.isp.denoise.bypass);
+        assert!(cfg.isp.antiring.bypass && !cfg.isp.ccm.bypass);
+        assert!(cfg.isp.blc.bypass && !cfg.isp.awb.bypass && cfg.isp.wbc.bypass && !cfg.isp.demosaic.bypass);
+        // 非 0/1 数字：报错（别名只认 0/1）
+        let bad = toml::from_str::<Config>("[cache]\nclean_on_exit = 2\n");
+        assert!(bad.is_err());
+        let bad = toml::from_str::<Config>("[cache]\nclean_on_exit = \"yes\"\n");
+        assert!(bad.is_err());
+        // 缺键仍走 serde(default)（别名不破坏默认值机制）
+        let d: Config = toml::from_str("").unwrap();
+        assert_eq!(d, Config::default());
     }
 
     /// 默认模板内置五条 FPGA dump 预设（nv12/yuv400/yuv420/rgb/raw）：
