@@ -326,3 +326,77 @@ fps / bit_shift）；demosaic / BLC / AWB / WBC 都是 isp 层标准算法模块
 **教训**：*用户三次递进否决同一块设计，说明根因是职责划分而非细节*——第一次
 （拆 struct）和第二次（迁子表）都只改了形态，第三次才把"预设 = 容器解析"
 这条边界划清。设计阶段应先问"这个节回答什么问题"，再决定键放哪。
+
+### 20.15 "人脸发蓝、黄蓝颠倒"：CFA 自动探测把 BGGR 判成 RGGB（2026-12-02）
+
+**现象**：640x360 cmodel dump（真实 BGGR）软解后人脸发蓝、黄色变蓝。日志
+`bayer 排列探测: bayer_rggb16le`，AWB `rgain=1.600 bgain=2.044`。
+
+**排查**：先怀疑 CSC 矩阵（`csc::rgb8_to_yuv444` 有 `色度符号_bt601方向` 单测
+钉死方向，排除）、demosaic 通道映射（`cfa_channels_四排列通道分布` /
+`px_type_与bayer_mode_xor等价` 单测覆盖四排列，排除）——算法层四处都查不出
+R/B 对调的可能，剩下的只能是**输入排列本身就错了**。回看日志：探测结果
+RGGB，用户确认实为 BGGR。RGGB 与 BGGR 的 2×2 块 R/B 位置**正好互换**——
+demosaic 后整幅图 R↔B 对调；灰世界 AWB 再把错位的通道拉成中性，所以看不出
+"整图偏色"，只在肤色这种 R 高的物体上暴露为蓝。日志里 `rgain=1.600 >
+bgain=2.044` 也不对劲——真实 cmodel 数据是 R=788 B=672，R 位更亮、增益应
+更小（1.40 / 1.65），对调后才是 1.60 / 2.04。
+
+**根因**：`detect_bayer_layout` 的 ② R/B 判别只凭"均值大者判 R"——假设自然
+图像 R>B。无标定 RAW 的传感器原始响应（量子效率 + 滤色片透射率）不保证
+这一点。① G 对角判别是稳健的（同通道均值差只剩涨落），② 是纯启发式。
+
+**处置**：不改探测算法（没有可靠的无标定 R/B 判据——加启发式只会换一种
+误判）。用户侧对策：**已知机型的预设显式写 `pixfmt = "bayer_bggr16le"`**，
+`bayer_auto16le` 只给排列未知的场景。设计文档 23.6.3 补了这条限制说明。
+
+**教训**：*"算法层全对"不等于"链路全对"*——排查顺序应是**输入元数据 →
+算法**，而不是反过来。CFA 排列是上游断言的事实，它错了后面每一步都"正确地"
+算出错的结果；日志里第一个 INFO 行（探测结果）比后面所有站行都值钱。
+
+### 20.16 `auto_blc`：给估计器一个显式开关（2026-12-02）
+
+20.10 把自动 OB 否决成"只推荐不施加"后，用户追加需求："加一个 auto_blc 参数，
+使能时用自动探测的参数覆盖用户配置"。与 20.10 不冲突——否决的是**默认**
+自动施加，现在把同一估计器降为显式 opt-in 的开关：
+
+- `BlackLevelConfig` 加 `auto_blc: bool`（默认 false，`de_bool` 0/1 别名）；
+- `run`：`auto_blc` → 施加 `estimate_ob` 的 per-CFA 四元（**不是**统一值——
+  比手动的 `[black_level; 4]` 多一层相位底噪差异校正）；否则 `black_level > 0`
+  → 统一值；否则不扣。三者互斥，`auto_blc` 优先级最高；
+- `stage_detail` 加分支：`BLC 自动 per-CFA Gr/R/B/Gb=…`，与手动 / 未配置
+  两种文案区分开；
+- 哈希：`auto_blc` 进 `BlackLevelConfig::hash_key`（影响像素）。
+
+**单测** `black_level_auto覆盖手动`：配 `black_level = 999` + `auto_blc`，断言
+施加值 = 估计值且 ≠ 999；扣完后对结果再估一次，四相位 1% 分位归 0（底噪已
+扣到 0 桶）。平坦场扣黑的风险在 config 注释与设计文档明示，不再加护栏。
+
+### 20.17 `rgb::gamma` 站：RGB 域亮度调节（2026-12-02）
+
+用户："能不能增加一个在 RGB 的 gamma 模块用来调亮度"。落地按 23.2 的文件
+粒度约定：新建 `isp/rgb/gamma.rs`（站 + `GammaConfig` 同文件），
+`build_pipe` rgb 域登记一行 `ccm → gamma → resize → antiring → contrast`。
+
+- 曲线 `out = 255 × (in/255)^(1/γ)`，256 项 LUT（`run` 内按 cfg 现算 256 次
+  `powf`，相对 O(n) 像素可忽略），像素侧复用 `contrast::apply_lut_rgb8`
+  纯查表；
+- **位置在 CCM 后、resize 前**：像素值变换与分辨率无关，放大前做 O(源像素)
+  更省；在 CCM 后是因为 CCM 是线性校正、gamma 是非线性观感调整，顺序反了
+  会把非线性混进 CCM 的线性假设；
+- `bypass()` = `is_identity()`：`bypass || γ≈1`——γ=1 数学上就是恒等映射，
+  没有 CCM 那种"矩阵内容与登记与否正交"的问题，隐式判据无歧义（决议 #34，
+  #28 的唯一例外）；
+- 非法 γ（NaN / ≤0）LUT 回落恒等，不报错。
+
+**单测**：`gamma_lut_方向端点单调`（γ=2 提亮中间调、端点 0/255 不动、单调、
+γ=2 → γ=0.5 往返 ±1、非法值恒等）、`gamma_站登记与改写`（γ≠1 登记 + 像素
+改写、bypass 不登记、哈希敏感）；`build_pipe_站序列快照` 加 γ=2.2 的 Full
+档站序（`… → rgb::gamma → rgb::resize → rgb::antiring`）与默认 γ=1 进
+`bypassed` 断言；`hash_key_参数敏感` 加 gamma / bypass；config 侧模板
+`[isp.gamma]` 节 + `bool_alias_0_1` 加 `bypass = 1`。
+
+**与 contrast 的分工**（两者都是 RGB 域逐通道 LUT，用户容易混）：contrast
+（W/S 快捷键，per-file，不进 config）绕 127.5 锚点拉斜率——黑还是黑白还是
+白，中间调 128 不动；gamma 搬中间调，端点不动。画面"发灰"用 gamma、"太平"
+用 contrast。

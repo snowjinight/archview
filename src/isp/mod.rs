@@ -17,7 +17,7 @@
 //! - **固定拓扑**（§23.3.3）：
 //!   ```text
 //!   Rgb8 ─→ [csc rgb→yuv444] ─→ [denoise] ─→ [sharpen] ─→ [csc yuv444→rgb8]
-//!        ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ Rgb8
+//!        ─→ [ccm] ─→ [gamma] ─→ [resize] ─→ [antiring] ─→ Rgb8
 //!   Bayer16 ─→ [blc] ─→ [awb] ─→ [wbc] ─→ [demosaic] ─→ （接入上行 Rgb8 链）
 //!   ```
 //! - **两次放大编排**（UI 层职责，算法层提供 [`Tier`]）：imgview 基础档
@@ -44,6 +44,7 @@ pub use plane::{PixelData, PixelFormat, Plane};
 pub use rgb::antiring::{Antiring, AntiringConfig};
 pub use rgb::ccm::{Ccm, CcmConfig};
 pub use rgb::contrast::Contrast;
+pub use rgb::gamma::{Gamma, GammaConfig};
 pub use rgb::resize::{resize_rgb8, Resize};
 pub use yuv444::denoise_bilateral::Bilateral;
 pub use yuv444::denoise_guided::Guided;
@@ -166,6 +167,8 @@ pub struct IspConfig {
     pub denoise: DenoiseConfig,
     pub antiring: AntiringConfig,
     pub ccm: CcmConfig,
+    /// gamma 亮度调节站 `[isp.gamma]`（RGB 域，contrast 前）
+    pub gamma: GammaConfig,
     /// 软解分辨率上限（像素数，默认 24M）：超过走 mpv（阶段 2 路由用）
     pub raw_max_pixels: u64,
 }
@@ -182,6 +185,7 @@ impl Default for IspConfig {
             denoise: DenoiseConfig::default(),
             antiring: AntiringConfig::default(),
             ccm: CcmConfig::default(),
+            gamma: GammaConfig::default(),
             raw_max_pixels: 24_000_000,
         }
     }
@@ -195,7 +199,7 @@ impl IspConfig {
     pub const OFF: Self = Self {
         raw_pipe: false,
         demosaic: DemosaicConfig { bypass: false, algo_str: String::new() },
-        blc: BlackLevelConfig { bypass: false, black_level: 0 },
+        blc: BlackLevelConfig { bypass: false, black_level: 0, auto_blc: false },
         awb: AwbConfig { bypass: true },
         wbc: WbcConfig { bypass: false, rgain: 1.0, bgain: 1.0 },
         sharpen: SharpenConfig::OFF,
@@ -208,6 +212,7 @@ impl IspConfig {
         },
         antiring: AntiringConfig { bypass: true },
         ccm: CcmConfig::IDENTITY,
+        gamma: GammaConfig { bypass: false, gamma: 1.0 },
         raw_max_pixels: u64::MAX,
     };
 
@@ -242,6 +247,7 @@ impl IspConfig {
         self.denoise.guided_radius.hash(&mut h);
         self.antiring.bypass.hash(&mut h);
         self.ccm.hash_key().hash(&mut h);
+        self.gamma.hash_key().hash(&mut h);
         self.demosaic.hash_key().hash(&mut h);
         self.blc.hash_key().hash(&mut h);
         self.awb.hash_key().hash(&mut h);
@@ -404,7 +410,9 @@ impl Pipe {
         self.stages.iter().map(|s| s.name()).collect()
     }
 
-    /// build 期 bypass 的站名（日志 / 测试快照用）
+    /// build 期 bypass 的站名（日志 / 测试快照用；非 test 构建仅 `run` 内部
+    /// 读字段，此访问器供测试与日志口径对账——暂留）
+    #[allow(dead_code)]
     pub fn bypassed(&self) -> &[&'static str] {
         &self.bypassed
     }
@@ -488,7 +496,10 @@ fn stage_detail(name: &str, frame: &Frame, cfg: &IspConfig) -> String {
                 .blc_estimate
                 .map(|e| format!("Gr/R/B/Gb={}/{}/{}/{}", e[0], e[1], e[2], e[3]))
                 .unwrap_or_default();
-            if cfg.blc.black_level == 0 {
+            if cfg.blc.auto_blc {
+                let ob = frame.black_level.unwrap_or([0; 4]);
+                format!("  BLC 自动 per-CFA Gr/R/B/Gb={}/{}/{}/{}", ob[0], ob[1], ob[2], ob[3])
+            } else if cfg.blc.black_level == 0 {
                 format!("  BLC 未配置（不扣），估计 {est}——推荐填入 [isp.blc] black_level")
             } else {
                 format!("  BLC 扣 {} 估计 {est}", cfg.blc.black_level)
@@ -519,7 +530,7 @@ fn stage_detail(name: &str, frame: &Frame, cfg: &IspConfig) -> String {
 ///                                                                   ▼
 ///                   Yuv444 ─→ [denoise] ─→ [sharpen] ─→ [csc: yuv444→rgb8]
 ///                                                                   │
-///                   Rgb8 ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ Rgb8（出口）
+///                   Rgb8 ─→ [ccm] ─→ [gamma] ─→ [resize] ─→ [antiring] ─→ Rgb8（出口）
 /// ```
 ///
 /// Bayer 入口四站在 Bayer16 域**原地改写或只产边车**，顺序固定：先扣黑
@@ -605,9 +616,10 @@ pub fn build_pipe(
     if cur == PixelFormat::Yuv444 {
         push(&mut stages, Box::new(csc::yuv444_to_rgb8::Yuv444ToRgb8));
     }
-    // ---- rgb 域：ccm → resize → antiring → contrast ----
+    // ---- rgb 域：ccm → gamma → resize → antiring → contrast ----
     for s in [
         Box::new(Ccm) as Box<dyn Stage>,
+        Box::new(Gamma),
         Box::new(Resize),
         Box::new(Antiring),
         Box::new(Contrast),
@@ -699,6 +711,17 @@ mod tests {
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Raw).unwrap().names(),
             ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::ccm"]
         );
+        // gamma 显式 γ≠1：登记在 ccm 后 resize 前；γ=1 默认进 bypassed
+        let mut c = on();
+        c.gamma.gamma = 2.2;
+        let p = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Full).unwrap();
+        assert_eq!(
+            p.names(),
+            ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::gamma", "rgb::resize", "rgb::antiring"]
+        );
+        assert!(!p.bypassed().contains(&"rgb::gamma"));
+        let p = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap();
+        assert!(p.bypassed().contains(&"rgb::gamma"), "γ=1 默认不登记");
         // Yuv444 出口：至 sharpen 止，无逆 CSC
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Yuv444, &on(), Tier::Raw).unwrap().names(),
@@ -712,7 +735,7 @@ mod tests {
             p.names(),
             ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
         );
-        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
         // AWB 开（bypass=false）：awb 登记、WBC 消费边车
         let mut awb_on = on();
         awb_on.awb.bypass = false;
@@ -744,7 +767,7 @@ mod tests {
         // bypassed（denoise/sharpen 在 Rgb8 汇合点因无 Y 域算法根本不在路径上）
         let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
         assert_eq!(p.names(), ["bayer::black_level", "bayer::wbc", "bayer::demosaic"]);
-        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
+        assert_eq!(p.bypassed(), ["bayer::awb", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring", "rgb::contrast"]);
         assert_eq!(
             build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
             ["csc::up420→444", "csc::yuv444→rgb8"]
@@ -903,8 +926,11 @@ mod tests {
             |p: &mut IspConfig| p.ccm.bypass = false,
             |p: &mut IspConfig| p.ccm.matrix[1][1] = 1.05,
             |p: &mut IspConfig| p.ccm.offset[0] = 2.0,
+            |p: &mut IspConfig| p.gamma.gamma = 2.2,
+            |p: &mut IspConfig| p.gamma.bypass = true,
             |p: &mut IspConfig| p.blc.bypass = true,
             |p: &mut IspConfig| p.blc.black_level = 60,
+            |p: &mut IspConfig| p.blc.auto_blc = true,
             |p: &mut IspConfig| p.awb.bypass = false,
             |p: &mut IspConfig| p.wbc.bypass = true,
             |p: &mut IspConfig| p.wbc.rgain = 1.5,

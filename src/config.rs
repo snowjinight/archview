@@ -734,7 +734,8 @@ impl Default for PlayerConfig {
 }
 
 /// ISP 算法层参数（[isp] 节，doc/架构设计/23 §23.6）：子节 = 算法站
-/// （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]`），
+/// （`[isp.sharpen]` / `[isp.denoise]` / `[isp.antiring]` / `[isp.ccm]` /
+/// `[isp.gamma]` / `[isp.blc]` / `[isp.awb]` / `[isp.wbc]` / `[isp.demosaic]`），
 /// 每个 struct 定义在对应算法站文件内（config 编辑器按节跳转直达算法）。
 /// 尺寸编排（预放大倍率/封顶）是运行期档位上下文（Tier × ppp），不在 config。
 /// imgview 图片放大链与 raw 软解链共用同一份；原 [image] 段 `image_full_*` 键
@@ -1483,10 +1484,18 @@ image_full_threshold = 2.0
 image_compare_full_resample_enable = false
 
 # ============ ISP 算法层（观感增强） ============
-# 算法层固定拓扑（doc/架构设计/23）：Bayer16 → BLC → AWB → WBC → demosaic →
-# Rgb8 → CSC → 降噪 → 锐化 → CSC → CCM → 放大 → 防振铃。每个算法站独立
-# 子节 = 独立 config struct（跳转直达站文件）；尺寸编排（预放大倍率/封顶/
-# 预算）是运行期档位上下文，不在此配置。
+# 算法层固定拓扑（doc/架构设计/23），子节按**像素域分组、域内按管线序**排列：
+#
+#   [isp]               总开关（软解路由）
+#   ── Bayer 域 ──      raw dump 软解入口，Bayer16 域原地改写或只产边车
+#     blc → awb → wbc → demosaic（→ Rgb8）
+#   ── YUV 域 ──        Rgb8 经无损 CSC 进 Yuv444，只改 Y 平面（U/V 不动）
+#     denoise → sharpen（→ Rgb8）
+#   ── RGB 域 ──        显示前的像素值变换
+#     ccm → gamma →（resize）→ antiring
+#
+# 每个算法站独立子节 = 独立 config struct（跳转直达站文件）；尺寸编排（预放大
+# 倍率/封顶/预算）是运行期档位上下文，不在此配置。
 # 高清档（full）解码时全链生效；基础档（翻页）只做预放大、零增强。
 # 参数热重载即时生效（已解码纹理按缓存键哈希自动陈旧、重开重解码）
 # bool 键通用：true/false 亦可写 0/1（如 bypass = 1 = bypass = true）
@@ -1505,10 +1514,12 @@ raw_pipe = true
 # 图片逐帧翻页浏览）
 raw_max_pixels = 24000000
 
-# ---- Bayer 域四站（仅 RAW dump 软解路径经过；管线序 BLC → AWB → WBC →
-# demosaic）。传感器原始响应 G 通道通常显著高于 R/B，不做白平衡的 raw 整体
-# 偏绿；黑电平不扣则暗部发灰、对比度压缩。与 [[raw.demux]] 预设无关——
-# 预设只管容器解析，这里是全局算法参数 ----
+# =====================================================================
+# ---- Bayer 域（仅 RAW dump 软解路径经过；管线序 BLC → AWB → WBC →
+# demosaic）。传感器原始响应 G 通道通常显著高于 R/B，不做白平衡的 raw
+# 整体偏绿；黑电平不扣则暗部发灰、对比度压缩。与 [[raw.demux]] 预设
+# 无关——预设只管容器解析，这里是全局算法参数 ----
+# =====================================================================
 
 # 黑电平扣除（扣在位深归一前的存储原值单位）。sensor OB 需标定——
 # 估计不可靠（同一份数据 1% 分位 ~150~220 vs 标定值 ~60 都可能），所以
@@ -1517,6 +1528,10 @@ raw_max_pixels = 24000000
 [isp.blc]
 bypass = false
 black_level = 0
+# 自动黑电平：true = 忽略 black_level，逐帧按 CFA 四相位各自的 1% 分位
+# 估计扣减（覆盖用户配置）。平坦场（灰卡/纯色背景）上估计 = 全帧亮度，
+# 会把整幅图扣黑——仅适合有真实暗部的自然图像，默认关
+auto_blc = false
 
 # 自动白平衡（灰世界：逐帧按 R/G/B 均值算 rgain/bgain）。默认 bypass——
 # 开启即**接管** [isp.wbc] 的 rgain/bgain（用户配的值无效）。大面积单色
@@ -1538,6 +1553,38 @@ bgain = 1.0
 [isp.demosaic]
 bypass = false
 algo = "gradient"
+
+# =====================================================================
+# ---- YUV 域（Rgb8 经无损 CSC 进 Yuv444；算法只改 Y 平面，色度不动。
+# 管线序 denoise → sharpen：先压噪再锐化——反过来锐化会把噪点一起放大 ----
+# =====================================================================
+
+# ---- 保边降噪（压平坦区噪点不糊边缘；独立于锐化 bypass）----
+[isp.denoise]
+
+# 站 bypass（true = 该站不参与管线，直通；逐站关闭可单独对比效果）
+bypass = false
+
+# 算法切换（两算法参数独立，strength 同量纲可同值对比；非法值回退导向并
+# WARN）：
+#   "guided"    = 导向滤波（默认）——按结构方差区分"平坦"与"渐变"，噪点
+#                 压掉而弱纹理/过渡带保留，锯齿感最弱、暗部渐变无分层；
+#   "bilateral" = 双边 3×3——孤立强噪点抑制更狠、眼部更锐；但渐进弱纹理
+#                 会被吸干（涂抹感、深放大锯齿）
+algo = "guided"
+
+# 双边颜色容忍度 σc（0~100 亮度级，仅 algo = "bilateral" 生效）：亮度差
+# 小于它的邻点参与平均。5~10 温和 / 10~20 通用 / 20~50 激进 / >50 ≈ 普通模糊
+bilateral_strength = 10.0
+
+# 导向结构容忍度（0~100 亮度级，仅 algo = "guided" 生效）：语义 = 局部亮度
+# 差容忍 D，内部换算 ε = D²——方差 ≪ ε 的区域被平均压噪，方差 ≫ ε 的区域
+# （边缘/渐变）原值保留。与双边 σc 同量纲，同值对比即可；涂抹感重 → 调小
+guided_strength = 10.0
+
+# 导向窗口半径（1~8，仅 guided 生效）：1（3×3）= 默认（人像实测定版）；
+# 2~4 重噪图；5~8 低频色斑，但平坦区涂抹感明显、弱纹理发糊
+guided_radius = 1
 
 # ---- unsharp 锐化（含白边抑制与 debug dump）----
 [isp.sharpen]
@@ -1611,34 +1658,31 @@ dump_y = false
 # dump shoot 白边抑制前后的增强量（差异值，整体 +128 偏移）各一张 bmp
 dump_enhance = false
 
-# ---- 保边降噪（压平坦区噪点不糊边缘；独立于锐化 bypass）----
-[isp.denoise]
+# =====================================================================
+# ---- RGB 域（显示前的像素值变换；管线序 ccm → gamma → resize → antiring。
+# ccm 是线性校正、gamma 是非线性观感调整，顺序不可反 ----
+# =====================================================================
 
-# 站 bypass（true = 该站不参与管线，直通；逐站关闭可单独对比效果）
+# ---- CCM 色彩校正矩阵（3×3 + 偏置）----
+# out_rgb = matrix × in_rgb + offset（逐像素线性变换，raw 软解做传感器
+# → sRGB 校正用）。站开关是显式 bypass（与其它站同一语义），矩阵内容与
+# 是否登记正交——默认 bypass = true 不参与管线
+[isp.ccm]
+bypass = true
+matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+offset = [0.0, 0.0, 0.0]
+
+# ---- gamma 亮度调节（CCM 后 / 放大前）----
+# out = 255 × (in/255)^(1/γ)，三通道同一 LUT。与对比度（W/S 快捷键，绕
+# 127.5 锚点拉斜率，黑还是黑白还是白）的分工：gamma 搬中间调——γ>1 提亮
+# 中间调（暗部细节出来，画面发灰时用）、γ<1 压暗中间调（对比感增强）。
+# raw 软解做完 BLC/AWB 后整体偏暗/偏灰，用本键调比改 WBC 增益直观——
+# 不动色彩平衡。gamma = 1.0（默认）= 恒等，站不登记零开销
+[isp.gamma]
 bypass = false
+gamma = 1.0
 
-# 算法切换（两算法参数独立，strength 同量纲可同值对比；非法值回退导向并
-# WARN）：
-#   "guided"    = 导向滤波（默认）——按结构方差区分"平坦"与"渐变"，噪点
-#                 压掉而弱纹理/过渡带保留，锯齿感最弱、暗部渐变无分层；
-#   "bilateral" = 双边 3×3——孤立强噪点抑制更狠、眼部更锐；但渐进弱纹理
-#                 会被吸干（涂抹感、深放大锯齿）
-algo = "guided"
-
-# 双边颜色容忍度 σc（0~100 亮度级，仅 algo = "bilateral" 生效）：亮度差
-# 小于它的邻点参与平均。5~10 温和 / 10~20 通用 / 20~50 激进 / >50 ≈ 普通模糊
-bilateral_strength = 10.0
-
-# 导向结构容忍度（0~100 亮度级，仅 algo = "guided" 生效）：语义 = 局部亮度
-# 差容忍 D，内部换算 ε = D²——方差 ≪ ε 的区域被平均压噪，方差 ≫ ε 的区域
-# （边缘/渐变）原值保留。与双边 σc 同量纲，同值对比即可；涂抹感重 → 调小
-guided_strength = 10.0
-
-# 导向窗口半径（1~8，仅 guided 生效）：1（3×3）= 默认（人像实测定版）；
-# 2~4 重噪图；5~8 低频色斑，但平坦区涂抹感明显、弱纹理发糊
-guided_radius = 1
-
-# ---- 防振铃（仅高清放大档生效）----
+# ---- 防振铃（仅高清放大档生效；resize 之后）----
 [isp.antiring]
 
 # 站 bypass：Lanczos 放大负瓣在强边两侧的过冲/欠冲（Gibbs 振铃）clamp 回源
@@ -1648,14 +1692,6 @@ guided_radius = 1
 # 白边，这个治放大时振铃。强边显"肉"或怀疑压细节时可 bypass 掉对比
 bypass = false
 
-# ---- CCM 色彩校正矩阵（3×3 + 偏移）----
-# out_rgb = matrix × in_rgb + offset（逐像素线性变换，raw 软解做传感器
-# → sRGB 校正用）。站开关是显式 bypass（与其它站同一语义），矩阵内容与
-# 是否登记正交——默认 bypass = true 不参与管线
-[isp.ccm]
-bypass = true
-matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-offset = [0.0, 0.0, 0.0]
 
 # ============ 解压预取 ============
 [extract]
@@ -1729,6 +1765,7 @@ mod tests {
             "[isp.denoise]",
             "[isp.antiring]",
             "[isp.ccm]",
+            "[isp.gamma]",
             "[ui]",
             "[extract]",
             "[vartidy]",
@@ -2013,12 +2050,16 @@ bypass = 1
 bypass = 0
 [isp.blc]
 bypass = 1
+auto_blc = 1
 [isp.awb]
 bypass = 0
 [isp.wbc]
 bypass = 1
 [isp.demosaic]
 bypass = 0
+[isp.gamma]
+bypass = 1
+gamma = 2.2
 "#,
         )
         .unwrap();
@@ -2031,6 +2072,7 @@ bypass = 0
         assert!(!cfg.isp.denoise.bypass);
         assert!(cfg.isp.antiring.bypass && !cfg.isp.ccm.bypass);
         assert!(cfg.isp.blc.bypass && !cfg.isp.awb.bypass && cfg.isp.wbc.bypass && !cfg.isp.demosaic.bypass);
+        assert!(cfg.isp.gamma.bypass && cfg.isp.blc.auto_blc);
         // 非 0/1 数字：报错（别名只认 0/1）
         let bad = toml::from_str::<Config>("[cache]\nclean_on_exit = 2\n");
         assert!(bad.is_err());

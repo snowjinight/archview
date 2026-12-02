@@ -8,6 +8,11 @@
 //!   "BLC 未配置…推荐填入"），用户看到后按需填进 config；
 //! - `black_level > 0`：全帧统一减去该值（saturating，钳 0），估计值仍
 //!   打印供对照（实际 OB 若与估计差一个量级，说明标定值可疑）。
+//! - `[isp.blc] auto_blc = true`（2026-12-02 追加）：**用逐帧估计覆盖用户
+//!   配置**——忽略 `black_level`，按 CFA 四相位各扣各自的 1% 分位估计
+//!   （per-CFA，非统一值）。平坦场（灰卡/纯色背景）上估计 = 全帧亮度，
+//!   会把整幅图扣黑——仅适合有真实暗部的自然图像，且是"自动接管型"
+//!   模块，默认关。
 //!
 //! 估计取 1% 分位而非全局 min：min 受单像素坏点支配（一个 0 就把估计拉到
 //! 底）；5% 又会把真实暗部细节算进底噪。直方图桶数 = 1 << min(bits, 14)，
@@ -26,13 +31,18 @@ pub struct BlackLevelConfig {
     /// 站 bypass（true = 不登记进 pipe，不算估计不扣）
     #[serde(deserialize_with = "crate::config::de_bool")]
     pub bypass: bool,
-    /// 黑电平（存储原值单位）：0 = 不扣（默认，INFO 报估计推荐）；>0 = 全帧统一减
+    /// 黑电平（存储原值单位）：0 = 不扣（默认，INFO 报估计推荐）；>0 = 全帧统一减。
+    /// `auto_blc = true` 时本键被忽略
     pub black_level: u32,
+    /// 自动黑电平（true = 用逐帧 1% 分位估计覆盖 `black_level`，per-CFA 各扣
+    /// 各自估计；默认 false）。平坦场会扣黑整幅图，显式 opt-in
+    #[serde(deserialize_with = "crate::config::de_bool")]
+    pub auto_blc: bool,
 }
 
 impl Default for BlackLevelConfig {
     fn default() -> Self {
-        Self { bypass: false, black_level: 0 }
+        Self { bypass: false, black_level: 0, auto_blc: false }
     }
 }
 
@@ -43,6 +53,7 @@ impl BlackLevelConfig {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.bypass.hash(&mut h);
         self.black_level.hash(&mut h);
+        self.auto_blc.hash(&mut h);
         h.finish()
     }
 }
@@ -69,13 +80,17 @@ impl Stage for BlackLevel {
             other => return Err(format!("black_level 站输入须 Bayer16，实得 {:?}", other.format())),
         };
         let est = estimate_ob(p);
-        if cfg.blc.black_level == 0 {
+        let ob = if cfg.blc.auto_blc {
+            // 自动：逐帧估计覆盖用户配置，per-CFA 各扣各的估计
+            est
+        } else if cfg.blc.black_level > 0 {
+            [cfg.blc.black_level; 4]
+        } else {
             // 不扣：估计值进 Frame 边车（Pipe::run 拼进 INFO 行推荐给用户）
             frame.black_level = None;
             frame.blc_estimate = Some(est);
             return Ok(());
-        }
-        let ob = [cfg.blc.black_level; 4];
+        };
         apply_ob(p, &ob);
         frame.black_level = Some(ob);
         frame.blc_estimate = Some(est);
@@ -149,8 +164,44 @@ mod tests {
 
     fn cfg(black_level: u32) -> IspConfig {
         let mut c = IspConfig::OFF;
-        c.blc = BlackLevelConfig { bypass: false, black_level };
+        c.blc = BlackLevelConfig { bypass: false, black_level, auto_blc: false };
         c
+    }
+
+    /// auto_blc：忽略用户配置的 black_level，按四相位 1% 分位估计 per-CFA
+    /// 各扣各的；边车回传实际施加的 per-CFA 值（≠ 统一值）
+    #[test]
+    fn black_level_auto覆盖手动() {
+        let base = [64u32, 60, 62, 64]; // Gr R B Gb
+        let mk = || {
+            bayer(Cfa::Rggb, 12, 64, 64, |x, y| {
+                let pt = Cfa::Rggb.px_type(x, y) as usize;
+                let n = ((x * 7 + y * 13) % 23) as u32;
+                let s = ((x * 15 + y * 3) % 1000) as u32;
+                (base[pt] + n + s) as u16
+            })
+        };
+        let mut c = cfg(999);
+        c.blc.auto_blc = true;
+        let mut f = Frame::new(PixelData::Bayer16(mk()));
+        BlackLevel.run(&mut f, &c).unwrap();
+        let ob = f.black_level.expect("auto_blc 应施加");
+        let est = f.blc_estimate.unwrap();
+        assert_eq!(ob, est, "auto_blc 施加值 = 估计值");
+        assert!(ob.iter().all(|&v| v < 999), "不应使用手动 999: {ob:?}");
+        // 施加后再估一次（扣除后底噪落在 0 桶附近）：四相位 1% 分位归 0
+        match &f.px {
+            PixelData::Bayer16(p) => {
+                let after = estimate_ob(p);
+                assert_eq!(after, [0; 4], "扣完估计值后底噪应在 0 桶: {after:?}");
+            }
+            _ => panic!(),
+        }
+        // 哈希敏感：auto_blc 影响像素
+        let a = BlackLevelConfig::default();
+        let mut b = a;
+        b.auto_blc = true;
+        assert_ne!(a.hash_key(), b.hash_key());
     }
 
     /// 估计（真实场景：底噪 + 信号）：四相位底噪各不同（R=60 G=64 B=62，

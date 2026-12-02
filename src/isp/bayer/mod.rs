@@ -20,7 +20,5 @@ pub mod demosaic_bilinear;
 pub mod demosaic_gradient;
 pub mod wbc;
 
-pub use awb::{Awb, AwbConfig};
-pub use black_level::{BlackLevel, BlackLevelConfig};
-pub use demosaic::{Demosaic, DemosaicConfig};
-pub use wbc::{Wbc, WbcConfig};
+// 注：不在此处 `pub use` 再导出四站——外部统一从 `crate::isp::{...}` 取
+// （isp/mod.rs 直接 use 子模块），中间层 re-export 无人引用只会招 unused_imports

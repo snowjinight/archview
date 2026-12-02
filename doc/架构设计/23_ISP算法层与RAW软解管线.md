@@ -1,9 +1,10 @@
 # 23. ISP 算法层与 RAW/YUV 软解管线
 
 > 状态：**设计定稿（2026-12-01 讨论定案，决议 #1~#28；2026-12-02 追加
-> #29~#32）；阶段 0 / 1 / 2 已实施，阶段 3 的 ① demosaic 配置 ④ BLC/AWB/WBC
+> #29~#34）；阶段 0 / 1 / 2 已实施，阶段 3 的 ① demosaic 配置 ④ BLC/AWB/WBC
 > ⑤ pipe 日志 ⑥ config 归属修正（Bayer 域四站归 `[isp.*]`）已实施、② 外部
-> CFA 算法接入被梯度内核取代、③ encode 接入按需未做**（实施状态见 23.11）。本节
+> CFA 算法接入被梯度内核取代、③ encode 接入按需未做**（实施状态见 23.11）。
+> 2026-12-02 追加落地：`[isp.blc] auto_blc`（#33）、`rgb::gamma` 站（#34）。本节
 > 回答三个问题：raw 软解像素算法放哪、
 > 什么时候绕开 mpv 走软解、imgview 的观感增强链如何与 raw 共享一份算法实现。
 > 前置阅读：[§13.6](13_渲染架构迁移.md)（RAW 媒体链路）、[§13.4](13_渲染架构迁移.md)
@@ -90,7 +91,7 @@ isp/
     up420_to_444.rs      色度上采样（Yuv420 → Yuv444，有损方向；MPEG-2 type-1 位置双线性）
     up400_to_444.rs      Yuv400 → Yuv444（U=V=128 填充，无损；gray16le 位深归一在此）
   bayer/        Bayer16 输入（pipe 拓扑序）
-    black_level.rs       黑电平站 BLC + BlackLevelConfig（[isp.blc]）：手动扣减；默认不扣，INFO 报 1% 分位估计供推荐（23.6.3）
+    black_level.rs       黑电平站 BLC + BlackLevelConfig（[isp.blc]）：手动扣减；默认不扣，INFO 报 1% 分位估计供推荐；`auto_blc` 用估计覆盖手动（23.6.3）
     awb.rs               自动白平衡站 + AwbConfig（[isp.awb]）：灰世界逐帧 rgain/bgain，开时接管 WBC（不改像素，产边车）
     wbc.rs               白平衡校正站 + WbcConfig（[isp.wbc]）：R 位 × rgain、B 位 × bgain（Q16 定点）
     demosaic.rs          去马赛克站 + DemosaicConfig（[isp.demosaic]，按 algo 分派内核；位深归一并入）
@@ -105,6 +106,7 @@ isp/
     antiring.rs
     resize.rs
     ccm.rs
+    gamma.rs              gamma 亮度调节 + GammaConfig（[isp.gamma]）：RGB 域中间调搬移，γ=1 不登记（23.6.4）
   yuv420/       Yuv420 输入：色度降噪（后续）；Y 平面算法经 Yuv444 适配层复用 yuv444/
 ```
 
@@ -230,7 +232,7 @@ Rgb8 ─→ [csc: rgb8→yuv444] ───────────────�
                                                                               │
                                      ┌────────────────────────────────────────┐
                                      ▼
-                   Rgb8 ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ [contrast] ─→ Rgb8（出口）
+                   Rgb8 ─→ [ccm] ─→ [gamma] ─→ [resize] ─→ [antiring] ─→ [contrast] ─→ Rgb8（出口）
 ```
 
 demosaic 站**直接输出 Rgb8**（插值 + 位深归一一体，签名 `Bayer16 → Rgb8`）——
@@ -444,6 +446,7 @@ raw_max_pixels = 24_000_000           # 软解分辨率上限，超过走 mpv（
 [isp.blc]                             # bayer::black_level 站（黑电平，扣在位深归一前）
 bypass = false                        # true = 不登记（也不算估计）
 black_level = 0                       # 存储原值单位；0 = 不扣（默认），每帧 INFO 报 CFA 四相位 1% 分位估计供推荐；>0 = 全帧统一减
+auto_blc = false                      # true = 逐帧估计（per-CFA）覆盖 black_level；平坦场会扣黑整幅图，显式 opt-in
 
 [isp.awb]                             # bayer::awb 站（灰世界统计，只产边车）
 bypass = true                         # 默认关（自动接管型模块显式 opt-in）；false = 逐帧算 rgain/bgain 并接管 WBC
@@ -485,6 +488,10 @@ bypass = true                         # 显式 bypass，不用"单位阵 = 恒�
 matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 offset = [0.0, 0.0, 0.0]
 
+[isp.gamma]                           # rgb::gamma 站（RGB 域中间调搬移，CCM 后 / 放大前）
+bypass = false                        # true = 不登记直通
+gamma = 1.0                           # out = 255·(in/255)^(1/γ)：>1 提亮中间调、<1 压暗；1.0（默认）= 恒等即不登记
+
 [[raw.demux]]                         # 预设 = 容器解析，无算法参数
 match = "*.raw"
 pixfmt = "bayer_auto16le"
@@ -522,12 +529,15 @@ bit_shift = 4
 | `rgb::antiring` | `AntiringConfig`（`[isp.antiring]`） | `bypass` | bool | 锐化 bypass / 曲线关 → 强制 bypass | false |
 | `rgb::ccm` | `CcmConfig`（`[isp.ccm]`） | `bypass` | bool | **显式开关**，不用单位阵隐式约定（决议 #28） | true |
 | | | `matrix` / `offset` | f32 3×3 + [f32;3] | 12 参数可配 | 单位阵 / 零偏移 |
+| `rgb::gamma` | `GammaConfig`（`[isp.gamma]`） | `bypass` | bool | true = 不登记直通 | false |
+| | | `gamma` | f32 | 0.1~4.0；`out = 255·(in/255)^(1/γ)`，>1 提亮中间调 / <1 压暗；**1.0 = 恒等即不登记**（隐式判据仅此一站：值即恒等映射，无歧义） | 1.0 |
 | `rgb::resize` | **无 config** | `ResizeSpec`（factor/cap/max_pixels） | 运行期 | 由 UI 层按 `Tier` × ppp 组装 | —（不进 config） |
 | —（转域 csc） | **无 config** | — | — | 按 RAW 类别自动启用：Yuv420/400 必过上采样；不开放 bypass | — |
 | —（路由） | `IspConfig` 顶层（`[isp]`） | `raw_pipe` | bool | RAW 走软解总开关（决议 #27） | true |
 | | | `raw_max_pixels` | u64 | — | 24M |
 | `bayer::black_level` | `BlackLevelConfig`（`[isp.blc]`） | `bypass` | bool | true = 不登记（也不算估计） | false |
-| | | `black_level` | u32 | 存储原值单位；0 = 不扣（INFO 报估计推荐） | 0 |
+| | | `black_level` | u32 | 存储原值单位；0 = 不扣（INFO 报估计推荐）；`auto_blc` 开时忽略 | 0 |
+| | | `auto_blc` | bool | true = 逐帧 1% 分位估计（per-CFA）**覆盖** `black_level`（决议 #33） | false |
 | `bayer::awb` | `AwbConfig`（`[isp.awb]`） | `bypass` | bool | false = 灰世界逐帧接管 WBC（登记则 WBC 强制登记） | **true**（自动接管型显式 opt-in） |
 | `bayer::wbc` | `WbcConfig`（`[isp.wbc]`） | `bypass` | bool | true = 不登记；AWB 登记时忽略本键强制登记 | false |
 | | | `rgain` / `bgain` | f32 / f32 | R / B 增益；AWB 开时被逐帧值替代 | 1.0 / 1.0 |
@@ -560,16 +570,24 @@ CFA 四位置均值 R=788 **G=1108** B=672，demosaic 后 RGB 均值 R=48 G=68 B
 
 | 站 | 输入 → 输出 | 作用 | 开关（`[isp.*]`） | 产出边车 |
 |---|---|---|---|---|
-| `bayer::black_level` | Bayer16 → Bayer16 | 全帧统一减 `black_level`（saturating，存储原值单位，位深归一前） | `[isp.blc] bypass` / `black_level = 0` 不扣 | `black_level`（施加值）/ `blc_estimate`（1% 分位估计 `[Gr,R,B,Gb]`） |
+| `bayer::black_level` | Bayer16 → Bayer16 | 全帧统一减 `black_level`（saturating，存储原值单位，位深归一前）；`auto_blc` 开时改为 per-CFA 各减各自 1% 分位估计（覆盖手动值） | `[isp.blc] bypass` / `black_level = 0` 不扣 / `auto_blc` | `black_level`（施加值 `[Gr,R,B,Gb]`）/ `blc_estimate`（1% 分位估计） |
 | `bayer::awb` | Bayer16 → Bayer16（**不改像素**） | 灰世界：R / G(Gr+Gb) / B 三通道均值 → `[g/r, 1, g/b]` | `[isp.awb] bypass`（默认 true） | `awb_gains`（f32 三元） |
 | `bayer::wbc` | Bayer16 → Bayer16 | R 位 × rgain、B 位 × bgain、G 位不动；Q16 定点 `(v×k)>>16`，clamp 到 bits 满量程 | `[isp.wbc] bypass`（AWB 登记时强制登记） | `wb_gains`（Q16 三元） |
 | `bayer::demosaic` | Bayer16 → Rgb8 | 插值 + 位深归一一体（HA 色差 + 四方向梯度加权） | `[isp.demosaic] bypass`（true → build Err）/ `algo` | — |
 
 **估计为何取 1% 分位而非 min**：min 受单像素坏点支配（一个 0 就把估计拉到底）；
 5% 又会把真实暗部细节算进底噪。直方图桶数 = `1 << min(bits, 14)`，O(n) 两趟
-无浮点。**为何不再自动施加**：首版曾做"自动扣 + 护栏（≤ 中位数 25%）"，
+无浮点。**为何默认不自动施加**：首版曾做"自动扣 + 护栏（≤ 中位数 25%）"，
 在平坦场（灰卡/纯色背景）上 1% 分位 = 全帧亮度，护栏只能缓解不能根治；
 且真实 dump 上估计值与标定值差一个量级——估计本身就是不可信的，不应作用像素。
+
+**`auto_blc`（2026-12-02 追加，决议 #33）——估计覆盖手动，但显式 opt-in**：
+`[isp.blc] auto_blc = true` 时忽略 `black_level`，按 CFA 四相位**各扣各自的**
+1% 分位估计（per-CFA，比统一值多一层相位底噪差异的校正）。与 #29 "只信手动"
+不矛盾：#29 否决的是"默认自动施加"，`auto_blc` 把同一估计器降为**用户可选的
+开关**——用户看过 INFO 推荐值、判断本场景估计可信（有真实暗部的自然图像）
+再开。平坦场退化的风险由文档与注释明示，不再加护栏。形态与 AWB 接管 WBC
+（#30）同构：**自动开 = 自动值，自动关 = 手动值，二选一不相乘**。
 
 **AWB 接管而非相乘**：首版设计"final = manual × auto"——用户填了标定值再开
 AWB 会双重校正。改为二选一：AWB 开就是 AWB 的值，关就是手动值，语义唯一。
@@ -581,6 +599,47 @@ AWB 会双重校正。改为二选一：AWB 开就是 AWB 的值，关就是手�
 OB 的数据上算，否则底噪被当成"灰色"拉低增益。四站 build 期 `bypass` 过滤
 （AWB 登记则 WBC 强制登记——边车要有消费者）；demosaic `bypass = true` 时
 `build_pipe` 返回 Err（Bayer16 入口不插值无法出 Rgb8）。
+
+**CFA 自动探测的 R/B 判别是启发式，不是保证**（2026-12-02 实测踩坑）：
+`bayer_auto16le`（[§13.6](13_渲染架构迁移.md)）的 ① G 对角判别稳健（同通道均值
+差只剩统计涨落），但 ② 组内 R/B 判别只凭"均值大者判 R"——假设自然图像 R>B。
+无标定 RAW 的传感器原始响应不满足该假设时（实测 cmodel dump G=1108 > R=788 >
+B=672，B 位反而比 R 位亮的场景）会判反：**BGGR 判成 RGGB，R/B 位置互换**——
+demosaic 后整幅图 R↔B 对调，灰世界 AWB 又把错位通道拉成中性，肤色 R 高变 B 高，
+表现为"人脸发蓝、黄蓝颠倒"。判反后 BLC 估计与 AWB 增益全部跟着错位（日志
+`rgain=1.600 bgain=2.044` 即真实 R/B 增益比例 1.40/1.65 的对调）。**对策**：
+已知机型的 dump 预设**显式写 `pixfmt = "bayer_bggr16le"`**，不用 auto；
+`bayer_auto16le` 只给排列未知、且画面 R>B 假设大致成立的场景。探测置信不足
+兜底 RGGB 同理——是兜底不是确认。
+
+### 23.6.4 RGB 域 gamma 亮度调节（2026-12-02 落地，决议 #34）
+
+**动机**：raw 软解做完 BLC / AWB 后，用户还缺一个"整体偏暗 / 偏灰"的调节
+手段——改 WBC 增益会动色彩平衡，contrast（W/S）只拉斜率不动中间调。
+
+**定义**：`out = 255 × (in/255)^(1/γ)`，三通道同一条 256 项 LUT。`γ > 1`
+提亮中间调（暗部细节出来，画面发灰时用）、`γ < 1` 压暗中间调（对比感增强）；
+端点 0 / 255 恒不动。
+
+**与 `rgb::contrast` 的分工**（两者都在 RGB 域、都是逐通道 LUT，语义不重叠）：
+
+| | `rgb::contrast` | `rgb::gamma` |
+|---|---|---|
+| 曲线 | 绕 127.5 锚点的线性斜率 `(v−127.5)×s+127.5` | 幂律 `(v/255)^(1/γ)` |
+| 中间调 128 | 不动 | 随 γ 搬移 |
+| 参数来源 | 运行期 per-file（W/S 快捷键，`Frame::contrast_lut` 注入，**不进 config**） | config 全局 `[isp.gamma] gamma` |
+| 恒等判据 | 无 LUT → run 期 skip | `γ = 1` → build 期不登记 |
+
+**位置：CCM 后、resize 前**。gamma 是像素值变换，与分辨率无关，放在放大前
+O(源像素) 更省；放在 CCM 后是因为 CCM 是"传感器 → sRGB 的线性校正"，gamma
+是在校正后的显示空间里调观感——顺序反了会把 gamma 的非线性混进 CCM 的线性
+假设。
+
+**`γ = 1` 即不登记——决议 #28 "全部用 bypass" 的唯一例外**：CCM 用显式
+`bypass` 是因为"矩阵内容与登记与否正交"（单位阵 ≠ 用户想跳过）；gamma 只有一个
+标量，`γ = 1` 在数学上就是恒等映射、没有"配了 1.0 却想让它生效"的语义空间，
+隐式判据无歧义。`bypass = true` 仍保留（与其它站同构、便于逐站对比时直接
+置位）。非法 γ（NaN / ≤0）LUT 回落恒等，不报错。
 
 ## 23.7 路由：什么时候绕开 mpv
 
@@ -978,9 +1037,12 @@ auto_bayer / bit_shift 流层）本就分散在 `play()` 内，重路由零重�
 | 30 | 白平衡站形态（2026-12-02 讨论） | **拆两站 awb / wbc，AWB 开时接管而非相乘**：`awb.rs` 灰世界只算 rgain/bgain 产边车、`wbc.rs` 施加 `rgain` / `bgain`；`[isp.awb] bypass = false` 时用户配的手动增益无效，由 AWB 逐帧值替代。否决首版"final = manual × auto"——用户填了标定值再开 AWB 会双重校正（23.6.3） |
 | 31 | pipe 日志口径（2026-12-02 讨论） | **INFO 报每站去留与耗时，DEBUG 报站内细节**：`Pipe::run` 每次运行一行 INFO（登记站序 / run 期 skip / build 期 bypass），每站执行完一行 INFO 耗时 + 边车摘录，合计一行；各站分散的 debug 耗时日志删除统一口径（23.11 阶段 3 ⑤） |
 | 32 | Bayer 域算法参数的 config 归属（2026-12-02 讨论，三轮递进） | **全部归 `[isp.*]` 全局节，`[[raw.demux]]` 只管容器解析**：demosaic / BLC / AWB / WBC 与 denoise / sharpen 平级，各自独立 struct 定义在站文件。否决首版 `[raw.demux.isp]` 表内嵌表（预设级 `RawIspParams`）——用户："raw demux 不是只是用来判断预设的吗？raw.demux 和 ISP 算法不要混在一起"。否决理由：①职责混淆（容器解析 vs 算法参数）；②BLC / WB 真实取值来自标定（手填）或逐帧统计（AWB），不需要按预设切换；③每算法独立 struct 才能让 config 编辑器按节直达站文件（#25 同款）。随删 `RawIspParams` / `RawLoad.raw_isp` / `RawFrameInfo.raw_isp` / `Frame::raw_isp` / `isp_hash()`，缓存键哈希单源 `IspConfig::hash_key()`（23.6.1 / 23.11 阶段 3 ⑥） |
+| 33 | BLC 自动估计是否可用（2026-12-02 追加） | **`[isp.blc] auto_blc` 显式开关，开 = 估计覆盖手动，关 = 手动**：与 #29 "只信手动"不矛盾——#29 否决的是**默认**自动施加；用户看过 INFO 推荐值、判断本场景可信后可开 `auto_blc`，按 CFA 四相位各扣各自 1% 分位估计（per-CFA）。形态与 #30 AWB 接管 WBC 同构（二选一不相乘）。平坦场扣黑风险由文档明示，不加护栏（#29 已证护栏无效）（23.6.3） |
+| 34 | RGB 域亮度调节形态（2026-12-02 追加） | **新增 `rgb::gamma` 站，`[isp.gamma] gamma` 全局 config，位置 CCM 后 / resize 前**：幂律 `out = 255·(in/255)^(1/γ)`，与 contrast（W/S per-file、线性斜率、不动中间调）分工明确——gamma 搬中间调、不动色彩平衡。**`γ = 1` 即不登记是 #28 "全部用 bypass" 的唯一例外**：单标量值即恒等映射，无"配了 1.0 却想生效"的语义空间；`bypass` 键仍保留同构（23.6.4） |
 
 ### 待决策
 
-无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#32。
-实施按 23.11 四阶段推进，阶段 0~2 与阶段 3 ①④⑤⑥ 已全部落地，剩余仅
+无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#34。
+实施按 23.11 四阶段推进，阶段 0~2 与阶段 3 ①④⑤⑥ 已全部落地，
+`[isp.blc] auto_blc`（#33）与 `rgb::gamma`（#34）已落地，剩余仅
 阶段 3 ③ encode 接入按需启动。
