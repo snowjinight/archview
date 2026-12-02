@@ -526,8 +526,9 @@ pub struct App {
     io: std::sync::Arc<crate::iosched::IoScheduler>,
     // 直方图开关（Ctrl+H；覆盖层随当前条目绘制，状态见 panels::paint_histogram）
     histogram_on: bool,
-    // raw 直方图软解服务（Ctrl+H 按需旁路：软解第 0 帧算直方图，不传纹理；
-    // 标准图片的直方图由 imgview 解码 worker 顺手算，不经此服务）
+    // mpv 路径直方图软解服务（决议 #36：Tier::Hist 专用 pipe，仅结构站 +
+    // contrast，与 mpv 直出的原始画面同源；软解显示路径直方图由 imgview
+    // worker 在 pipe 产物上顺手算，不经此服务）
     hist_raw: crate::rawdec::HistService,
     // 方向键 tap/hold 手势状态：(方向 -1/+1, 锚点时刻, tap 待决)。
     // tap 待决=true：锚点=按下时刻，未发任何 seek——释放时按压 < 500ms
@@ -699,7 +700,8 @@ impl App {
             compare: None,
             rawdec: RawFrameService::new(cc.egui_ctx.clone(), io.clone()).with_isp(isp_cfg.clone()),
             histogram_on: false,
-            hist_raw: crate::rawdec::HistService::new(cc.egui_ctx.clone(), io.clone()).with_isp(isp_cfg),
+            hist_raw: crate::rawdec::HistService::new(cc.egui_ctx.clone(), io.clone())
+                .with_isp(isp_cfg),
             io,
             arrow_hold: None,
             contrast_map,
@@ -1059,7 +1061,7 @@ impl eframe::App for App {
         // 此处 try_recv 空转零开销）
         self.rawdec.poll();
         probe!("poll_rawdec");
-        // raw 直方图软解结果轮询（Ctrl+H 旁路：后台线程 → UI 线程取直方图）
+        // mpv 直方图旁路轮询（决议 #36：Tier::Hist 专用 pipe → UI 取直方图）
         self.hist_raw.poll();
         probe!("poll_hist");
         // 对比模式 tick（raw 帧轮询/对齐、image 栏自愈、非流式落地检查）

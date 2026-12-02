@@ -559,7 +559,7 @@ impl App {
         self.img.set_cap(new_cfg.image.image_cache_count.max(1));
         self.img.set_orig_budget(new_cfg.image.image_orig_cache_mb);
         // ISP 参数（resize 开关）：下次解码生效；增强算法变更由重放当前项重解。
-        // raw 软解 / 直方图两个服务同份参数（决议 #14：同一帧两处观感一致）
+        // raw 软解 / mpv 直方图两个服务同份参数（决议 #14：同一帧两处观感一致）
         self.img.set_isp(new_cfg.isp.clone());
         self.rawdec.set_isp(new_cfg.isp.clone());
         self.hist_raw.set_isp(new_cfg.isp.clone());
@@ -1829,10 +1829,13 @@ impl App {
                 let dir = crate::cache::cache_dir(&self.cfg);
                 ImageSource::File(crate::cache::dest_path(&dir, id, key.1, &name))
             };
+            // Ctrl+H 旁路（决议 #36）：独立 HistService，Tier::Hist 专用 pipe
+            //（仅格式转换结构站 + contrast）——mpv 画面是原始数据直出未经
+            // ISP 增强，直方图必须与所见同源；不与帧链路（全量 pipe）混用
             self.hist_raw.retain(&[key]);
             let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
             self.hist_raw
-                .request(key, &source, &name, size, &self.cfg, contrast);
+                .request(key, &source, &name, Some(size), &self.cfg, contrast);
             match self.hist_raw.histogram(key) {
                 None => paint_hist_status(ui, area, "直方图：软解中…"),
                 Some(Ok(h)) => {

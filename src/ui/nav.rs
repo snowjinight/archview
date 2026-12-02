@@ -626,7 +626,7 @@ impl App {
         if hist_toggle {
             self.histogram_on = !self.histogram_on;
             if !self.histogram_on {
-                // 关闭即清 raw 侧缓存：下次开启按当前条目重新软解，
+                // 关闭即清直方图缓存：下次开启按当前条目重新软解，
                 // 避免长会话里历史 key 的直方图驻留内存
                 self.hist_raw.retain(&[]);
             }

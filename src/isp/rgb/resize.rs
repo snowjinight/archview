@@ -67,8 +67,8 @@ impl Stage for Resize {
     }
     fn bypass(&self, _cfg: &IspConfig, tier: Tier) -> bool {
         // 尺寸编排属 UI 层职责（两次放大的放大节点），不受任何 config 开关
-        // 控制——仅 raw/encode 档不放大
-        tier == Tier::Raw
+        // 控制——raw/encode 档与直方图档不放大
+        tier == Tier::Raw || tier == Tier::Hist
     }
     fn skip(&self, frame: &Frame) -> bool {
         // run 期：无调用上下文或倍率 ≤1 无放大语义

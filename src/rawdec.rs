@@ -1008,6 +1008,13 @@ impl RawFrameService {
         self.errs.get(&key)
     }
 
+    /// 帧产物直方图（帧链路存下来的图上算好的 hist）：单图 mpv Ctrl+H 旁路
+    /// 直接读存下来的图，不另设独立直方图服务（决议 #35 收敛，HistService
+    /// 已并入帧链路——同一份软解产物纹理/直方图/checkpoint 三合一）
+    pub(crate) fn frame_hist(&self, key: ImgKey) -> Option<&Histogram> {
+        self.frames.get(&key).map(|t| &t.hist)
+    }
+
     /// 请求在途判定（预留：等待文案区分用）
     #[allow(dead_code)]
     pub(crate) fn is_pending(&self, key: ImgKey) -> bool {
@@ -1045,138 +1052,105 @@ impl RawFrameService {
     }
 }
 
+// ---------------------------------------------------------------------------
+// mpv 直方图旁路服务（决议 #36，Tier::Hist 专用 pipe）
+// ---------------------------------------------------------------------------
+
+enum HistMsg {
+    Done(HistDone),
+}
+
 struct HistDone {
     key: ImgKey,
     contrast: i32,
     /// 提交代次（= 提交序号）：poll 落终态前校验占位归属
     gen: u64,
     res: Result<Histogram, String>,
-    /// 产物 checkpoint（Ok 时 Some）：contrast 变更时末端重放免读源（决议 #35）
-    checkpoint: Option<Arc<RawCheckpoint>>,
-    /// 产物对应的上游 ISP 哈希（worker spawn 时刻快照）：重放守卫比对
-    isp_hash: u64,
 }
 
-/// 直方图结果条目（contrast 记录在案：W/S 调对比度后同 key 按 contrast 陈旧判定重算）
-struct HistEntry {
-    contrast: i32,
-    res: Result<Histogram, String>,
-    /// pipe 出口 checkpoint（决议 #35）：上游哈希不变时跨 contrast 复用
-    checkpoint: Option<Arc<RawCheckpoint>>,
-    isp_hash: u64,
-}
-
-/// 直方图链路消息：Buffer = 读毕回执（调度器读线程直投，设计 §19 D3），
-/// Done = 解码段产物/读段失败收尾
-enum HistMsg {
-    Buffer {
-        key: ImgKey,
-        contrast: i32,
-        /// 提交代次（= 提交序号）：poll 校验占位归属
-        gen: u64,
-        data: Vec<u8>,
-        info: RawFrameInfo,
-        /// 预解析排列名（回传供缓存，帧链路同款）
-        resolved: Option<String>,
-    },
-    Done(HistDone),
-}
-
-/// 直方图链路 pending 条目（设计 §19 D6：pending 语义 = "已提交等产物"）
-#[derive(Clone)]
 struct HistPend {
-    /// 发起时刻（读段计时起点；Buffer 投回后转入解码段计时）
     at: Instant,
-    /// 解码段计时起点（None = 仍在排队/读段）
+    /// 读段投回时刻（None = 读段在途）：看门狗分段计时（iosched 统一节奏）
     decode_at: Option<Instant>,
-    /// 提交代次（= 提交序号）
     gen: u64,
-    /// 调度器提交令牌（读段超时剔除时 cancel_token 摘队）
     token: u64,
 }
 
-/// raw 直方图软解服务（Ctrl+H 单图直方图的 raw 侧入口）：单图显示走
-/// mpv dump 播放（GPU 侧，无 CPU 像素），直方图需要像素 → 按需软解
-/// 第 0 帧（复用 decode_raw_frame：同一位移/转换链，直方图与屏幕显示
-/// 逐位一致）。事件驱动旁路消费者：Ctrl+H 才发起、后台线程、不干预
-/// mpv 显示路径；只算直方图不传纹理
+/// 直方图结果条目（contrast 记录在案：W/S 调对比度后同 key 重算）
+struct HistEntry {
+    contrast: i32,
+    res: Result<Histogram, String>,
+}
+
+/// mpv 播放路径（raw dump）Ctrl+H 直方图软解服务：**Tier::Hist 专用 pipe**
+/// （仅格式转换结构站 + contrast，增强站全 bypass——mpv 画面未经 ISP 增强，
+/// 直方图必须与所见同源，决议 #36）。独立于 RawFrameService 帧链路（那是
+/// 全量 pipe 产物，服务软解显示路径）；不产纹理/checkpoint
 pub(crate) struct HistService {
-    /// 统一 IO 代理读调度器（软解整帧读走 Decode 类，设计 §19）
-    sched: Arc<IoScheduler>,
     tx: Sender<HistMsg>,
     rx: Receiver<HistMsg>,
-    /// key → 在途条目：看门狗分段计时；剔除 cancel_token 摘队，迟到回执
-    /// 按代次校验丢弃（设计 §19 D6）
     pending: HashMap<ImgKey, HistPend>,
-    /// 提交序号发生器（gen 与 token 同源，0 = 无令牌哨兵，从 1 起发）
-    sub_seq: u64,
-    /// 已解析的 bayer 排列（key → 落定 pixfmt）：与帧链路 resolved 缓存同
-    /// 语义的自有副本——命中免 auto_bayer 整帧统计重跑（24~48MB 全图探测）
-    resolved: HashMap<ImgKey, String>,
-    /// 已就绪结果（Ok=直方图 / Err=确定性失败文案，不重试）
     done: HashMap<ImgKey, HistEntry>,
-    /// 全局 ISP 参数：直方图与显示帧同 pipe 同参数（§23.5.3 不变量）
-    isp: crate::isp::IspConfig,
+    sub_seq: u64,
+    sched: Arc<IoScheduler>,
     ctx: egui::Context,
+    isp: Arc<crate::isp::IspConfig>,
 }
 
 impl HistService {
     pub(crate) fn new(ctx: egui::Context, sched: Arc<IoScheduler>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
-            sched,
             tx,
             rx,
             pending: HashMap::new(),
-            sub_seq: 1,
-            resolved: HashMap::new(),
             done: HashMap::new(),
-            isp: crate::isp::IspConfig::default(),
+            sub_seq: 0,
+            sched,
             ctx,
+            isp: Arc::new(crate::isp::IspConfig::default()),
         }
     }
 
-    pub(crate) fn set_isp(&mut self, isp: crate::isp::IspConfig) {
-        self.isp = isp;
-    }
-
+    /// 与 imgview / RawFrameService 同份 ISP 参数（决议 #14）
     pub(crate) fn with_isp(mut self, isp: crate::isp::IspConfig) -> Self {
-        self.isp = isp;
+        self.isp = Arc::new(isp);
         self
     }
 
-    /// 确保当前 key 的直方图在途（幂等；contrast 变化视为陈旧自动重算）。
-    /// 预设未命中（标准容器/视频）与配置错误（Err）直接落 done——UI 覆盖层
-    /// 显示状态文案，不发线程
+    pub(crate) fn set_isp(&mut self, isp: crate::isp::IspConfig) {
+        self.isp = Arc::new(isp);
+    }
+
+    /// 直方图产物（None = 软解中/未请求；Some(Err) = 终态失败文案）
+    pub(crate) fn histogram(&self, key: ImgKey) -> Option<Result<&Histogram, &String>> {
+        self.done
+            .get(&key)
+            .map(|e| e.res.as_ref().map_err(|m| m as &String))
+    }
+
+    pub(crate) fn retain(&mut self, keys: &[ImgKey]) {
+        self.pending.retain(|k, _| keys.contains(k));
+        self.done.retain(|k, _| keys.contains(k));
+    }
+
+    /// Ctrl+H 按需请求（幂等）：预设未命中/配置错误直落 Err 终态（不发线程）；
+    /// 命中则排队读段 → rawhist worker 跑 [`hist_frame`]（Tier::Hist pipe）
     pub(crate) fn request(
         &mut self,
         key: ImgKey,
         source: &ImageSource,
         name: &str,
-        size: u64,
+        size: Option<u64>,
         cfg: &Config,
         contrast: i32,
     ) {
         if self.pending.contains_key(&key)
-            || self
-                .done
-                .get(&key)
-                // 同 contrast 的 Err 也是终态：损坏文件每帧重触发 24MP 软解
-                // 是死循环（失败≠可重试；换 contrast / retain 清理后可再来）
-                .is_some_and(|e| e.contrast == contrast)
+            || self.done.get(&key).is_some_and(|e| e.contrast == contrast)
         {
             return;
         }
-        // checkpoint 再上车（决议 #35）：已有产物且上游哈希不变（仅 contrast
-        // 陈旧）→ 免读源直接末端重放 worker（直方图链路同模型）
-        if let Some(e) = self.done.get(&key) {
-            if e.contrast != contrast && e.isp_hash == self.isp.hash_key() {
-                if let Some(cp) = e.checkpoint.clone() {
-                    return self.request_replay(key, contrast, e.isp_hash, cp);
-                }
-            }
-        }
-        let rl = match raw_demux_opts(cfg, name, Some(size)) {
+        let rl = match crate::rawdec::raw_demux_opts(cfg, name, size) {
             Ok(Some(rl)) => rl,
             Ok(None) => {
                 self.done.insert(
@@ -1184,330 +1158,135 @@ impl HistService {
                     HistEntry {
                         contrast,
                         res: Err("非 raw 裸数据（标准视频不支持直方图）".into()),
-                        checkpoint: None,
-                        isp_hash: 0,
                     },
                 );
                 return;
             }
             Err(e) => {
-                self.done.insert(
-                    key,
-                    HistEntry {
-                        contrast,
-                        res: Err(format!("raw 预设错误: {e}")),
-                        checkpoint: None,
-                        isp_hash: 0,
-                    },
-                );
+                self.done
+                    .insert(key, HistEntry { contrast, res: Err(format!("raw 预设错误: {e}")) });
                 return;
             }
         };
-        // 已解析排列命中（帧链路探测过）：预置 pixfmt 免 auto_bayer 整帧
-        // 统计重跑（24~48MB 全图探测），直方图与显示同排列逐位一致
-        let mut info = match raw_frame_info(&rl, size) {
-            Ok(i) => i,
+        let info = match crate::rawdec::raw_frame_info(&rl, size.unwrap_or(0)) {
+            Ok(info) => info,
             Err(e) => {
-                self.done.insert(
-                    key,
-                    HistEntry {
-                        contrast,
-                        res: Err(format!("raw 帧参数错误: {e}")),
-                        checkpoint: None,
-                        isp_hash: 0,
-                    },
-                );
+                self.done
+                    .insert(key, HistEntry { contrast, res: Err(format!("raw 帧参数错误: {e}")) });
                 return;
             }
         };
-        if let Some(n) = self.resolved.get(&key) {
-            info.pixfmt = n.clone();
-            info.auto_bayer = false;
-        }
-        // 读段 = Decode 类代理读（软解整帧读，设计 §19）：IoJob 入调度器
-        // 队列，读毕直投 HistMsg::Buffer，poll 收到 spawn 纯 CPU 直方图 worker。
-        // gen 与 token 同源自增（重发前看门狗按 token 摘队、迟到回执按 gen 丢弃）
         let seq = self.sub_seq;
         self.sub_seq += 1;
-        let now = Instant::now();
+        let token = seq;
+        let class = IoClass::Decode;
         self.pending.insert(
             key,
-            HistPend {
-                at: now,
-                decode_at: None,
-                gen: seq,
-                token: seq,
-            },
+            HistPend { at: Instant::now(), decode_at: None, gen: seq, token },
         );
+        // 读段走 iosched 统一发牌（与帧链路同预算池）；读线程里 spawn
+        // rawhist worker 跑 hist_frame（panic 捕获防 UI 死局）
         let work_source = source.clone();
-        let work_name = name.to_owned();
-        let tx = self.tx.clone();
+        let work_info = info;
+        let tx_w = self.tx.clone();
+        let tx_d = self.tx.clone();
+        let ctx_w = self.ctx.clone();
         let ctx = self.ctx.clone();
+        let isp = self.isp.clone();
+        let gen = seq;
         let work = Box::new(move || {
+            let mut info = work_info;
             match read_frame_bytes(&work_source, &mut info, 0) {
-                Ok((data, resolved)) => {
-                    let _ = tx.send(HistMsg::Buffer {
-                        key,
-                        contrast,
-                        gen: seq,
-                        data,
-                        info,
-                        resolved,
-                    });
+                Ok((data, _resolved)) => {
+                    let r = std::thread::Builder::new()
+                        .name("rawhist".into())
+                        .spawn({
+                            let tx_w = tx_w.clone();
+                            let ctx_w = ctx_w.clone();
+                            move || {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || hist_frame(&info, &data, contrast, &isp),
+                            ))
+                            .map_err(|_| "raw 直方图线程 panic".to_string())
+                            .and_then(|r| r);
+                            let _ = tx_w.send(HistMsg::Done(HistDone { key, contrast, gen, res }));
+                            ctx_w.request_repaint();
+                        }
+                        });
+                    if r.is_err() {
+                        let _ = tx_w.send(HistMsg::Done(HistDone {
+                            key,
+                            contrast,
+                            gen,
+                            res: Err("直方图线程创建失败".into()),
+                        }));
+                    }
                     Ok(Vec::new())
                 }
                 Err(e) => Err(e),
             }
         });
-        let tx_done = self.tx.clone();
         let on_done = Box::new(move |r: Result<Vec<u8>, String>| {
             if let Err(e) = r {
-                // 读段失败（含读线程 panic 转 Err）：直投失败收尾
-                tracing::error!("raw 直方图读段失败 [{key:?}] gen{seq}: {e}");
-                let _ = tx_done.send(HistMsg::Done(HistDone {
+                // 读段失败（含读线程 panic 转 Err）：直投 Err 终态
+                let _ = tx_d.send(HistMsg::Done(HistDone {
                     key,
                     contrast,
-                    gen: seq,
+                    gen,
                     res: Err(e),
-                    checkpoint: None,
-                    isp_hash: 0,
                 }));
             }
             ctx.request_repaint();
         });
         self.sched.submit(IoJob {
-            name: format!("直方图 {work_name}"),
-            class: IoClass::Decode,
-            token: seq,
+            name: format!("hist {key:?}"),
+            class,
+            token,
             heavy: true,
             work,
             on_done,
         });
+        self.ctx.request_repaint();
     }
 
-    /// checkpoint 末端重放请求（直方图链路，决议 #35 再上车）：免读源 spawn
-    /// rawhist 重放 worker。占位 decode_at 即时置位（无读段，直接解码段计时），
-    /// 回执走 HistMsg::Done 同一落表口
-    fn request_replay(&mut self, key: ImgKey, contrast: i32, hash: u64, cp: Arc<RawCheckpoint>) {
-        let seq = self.sub_seq;
-        self.sub_seq += 1;
-        self.pending.insert(
-            key,
-            HistPend {
-                at: Instant::now(),
-                decode_at: Some(Instant::now()),
-                gen: seq,
-                token: seq,
-            },
-        );
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        let r = std::thread::Builder::new()
-            .name("rawhist".into())
-            .spawn(move || {
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    replay_contrast(&cp, contrast).map(|(_, hist)| hist)
-                }))
-                .map_err(|_| "raw 直方图重放线程 panic".to_string())
-                .and_then(|r| r);
-                let (res, checkpoint) = match out {
-                    Ok(h) => (Ok(h), Some(cp)),
-                    Err(e) => (Err(e), None),
-                };
-                let _ = tx.send(HistMsg::Done(HistDone {
-                    key,
-                    contrast,
-                    gen: seq,
-                    res,
-                    checkpoint,
-                    isp_hash: hash,
-                }));
-                ctx.request_repaint();
-            });
-        if r.is_err() {
-            tracing::error!("raw 直方图重放 worker spawn 失败 [{key:?}] gen{seq}");
-            self.pending.remove(&key);
-            self.done.insert(
-                key,
-                HistEntry {
-                    contrast,
-                    res: Err("直方图线程创建失败".into()),
-                    checkpoint: None,
-                    isp_hash: hash,
-                },
-            );
-        }
-    }
-
-    /// UI 线程每帧排空结果
+    /// UI 线程每帧排空结果 + 解码段看门狗（与 RawFrameService 同节奏）
     pub(crate) fn poll(&mut self) {
-        let mut repaint = false;
         while let Ok(m) = self.rx.try_recv() {
-            match m {
-                HistMsg::Buffer { key, contrast, gen, data, info, resolved } => {
-                    // 在途占位校验（代次归属）：已剔除（看门狗/retain）或旧
-                    // 代次的迟到回执丢弃（取消语义，设计 §19 D3/D6）
-                    let hit = self
-                        .pending
-                        .get_mut(&key)
-                        .filter(|p| p.gen == gen)
-                        .is_some();
-                    if !hit {
-                        tracing::debug!("迟到 HistBuffer 丢弃 {key:?} gen{gen}（已剔除/旧代次）");
-                        continue;
-                    }
-                    // 预解析排列回填缓存（帧链路同款）：auto_bayer 整帧统计
-                    // 探测结果跨 contrast 复用，免重复 24~48MB 全图扫描
-                    if let Some(name) = resolved {
-                        self.resolved.insert(key, name);
-                    }
-                    // 转入解码段计时（Buffer 投回即读段成功）
-                    if let Some(p) = self.pending.get_mut(&key) {
-                        p.decode_at = Some(Instant::now());
-                    }
-                    // 解码段纯 CPU worker spawn（设计 §19 D3）：isp pipe +
-                    // contrast LUT + 直方图（LUT 落显示像素再统计，直方图
-                    // 与屏幕显示逐位一致）
-                    let tx = self.tx.clone();
-                    let ctx2 = self.ctx.clone();
-                    let isp = self.isp.clone();
-                    let hash = self.isp.hash_key();
-                    let r = std::thread::Builder::new()
-                        .name("rawhist".into())
-                        .spawn(move || {
-                            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                // 上游全量段（出口 checkpoint）→ 末端重放：
-                                // checkpoint 随产物落 done（决议 #35）
-                                decode_checkpoint(&info, &data, &isp).and_then(|cp| {
-                                    replay_contrast(&cp, contrast).map(move |(_, hist)| (hist, cp))
-                                })
-                            }))
-                            .map_err(|_| "raw 直方图线程 panic".to_string())
-                            .and_then(|r| r);
-                            let (res, checkpoint) = match out {
-                                Ok((hist, cp)) => (Ok(hist), Some(Arc::new(cp))),
-                                Err(e) => (Err(e), None),
-                            };
-                            let _ = tx.send(HistMsg::Done(HistDone {
-                                key,
-                                contrast,
-                                gen,
-                                res,
-                                checkpoint,
-                                isp_hash: hash,
-                            }));
-                            ctx2.request_repaint();
-                        });
-                    if r.is_err() {
-                        tracing::error!("raw 直方图解码 worker spawn 失败 [{key:?}] gen{gen}");
-                        self.pending.remove(&key);
-                        self.done.insert(
-                            key,
-                            HistEntry {
-                                contrast,
-                                res: Err("直方图线程创建失败".into()),
-                                checkpoint: None,
-                                isp_hash: hash,
-                            },
-                        );
-                    }
-                }
-                HistMsg::Done(m) => {
-                    // 代次校验：旧 worker 的迟到失败不得吃掉当代次的占位
-                    //（已被看门狗剔除重发的请求，旧失败落地会把新在途顶掉）
-                    let hit = self
-                        .pending
-                        .get(&m.key)
-                        .is_some_and(|p| p.gen == m.gen);
-                    if hit {
-                        self.pending.remove(&m.key);
-                        self.done.insert(
-                            m.key,
-                            HistEntry {
-                                contrast: m.contrast,
-                                res: m.res,
-                                checkpoint: m.checkpoint,
-                                isp_hash: m.isp_hash,
-                            },
-                        );
-                    } else {
-                        tracing::debug!(
-                            "迟到 HistDone 丢弃 {key:?} gen{gen}（已剔除/旧代次）",
-                            key = m.key,
-                            gen = m.gen
-                        );
-                    }
+            let HistMsg::Done(m) = m;
+            let Some(p) = self.pending.get(&m.key) else {
+                continue; // retain 已剔除：迟到回执丢弃
+            };
+            if p.gen != m.gen {
+                continue; // 旧代次失败不得吃掉重发占位
+            }
+            self.pending.remove(&m.key);
+            self.done.insert(
+                m.key,
+                HistEntry { contrast: m.contrast, res: m.res },
+            );
+            self.ctx.request_repaint();
+        }
+        // 解码段看门狗：decode_at 超时落 Err 终态（i32::MAX 防重试死循环）
+        let mut timed_out = Vec::new();
+        let now = Instant::now();
+        for (k, p) in &self.pending {
+            if let Some(t) = p.decode_at {
+                if now.duration_since(t) > crate::imgview::PENDING_TIMEOUT {
+                    timed_out.push(*k);
                 }
             }
-            repaint = true;
         }
-        // 看门狗分段计时（imgview full 同款）：读段（排队+源读）超
-        // FULL_READ_TIMEOUT = 慢盘大读未归，剔除占位并按 token 摘掉仍在
-        // 排队的旧任务防重发堆积（可重试，不落终态）；解码段（纯 CPU
-        // worker）超 PENDING_TIMEOUT = worker 卡死/消息丢失，落 Err 终态
-        // 放行重发（与 imgview 直方图语义一致）
-        let now = Instant::now();
-        let expired_read: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| {
-                p.decode_at.is_none() && now.duration_since(p.at) > crate::imgview::FULL_READ_TIMEOUT
-            })
-            .map(|(k, p)| (*k, p.token))
-            .collect();
-        for (k, token) in expired_read {
-            let n = self.sched.cancel_token(IoClass::Decode, token);
+        for k in timed_out {
             self.pending.remove(&k);
-            tracing::error!(
-                "raw 直方图读段超时 [{k:?}]（>{:?} 未读毕），剔除占位可重试（摘队 {n}）",
-                crate::imgview::FULL_READ_TIMEOUT
-            );
-        }
-        let expired_decode: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| {
-                p.decode_at
-                    .is_some_and(|t0| now.duration_since(t0) > crate::imgview::PENDING_TIMEOUT)
-            })
-            .map(|(k, _)| *k)
-            .collect();
-        for k in expired_decode {
-            self.pending.remove(&k);
-            tracing::error!("raw 直方图解码段超时放弃 [{k:?}]（落终态，可重试）");
             self.done.insert(
                 k,
                 HistEntry {
-                    contrast: i32::MAX, // 任意值：Err 本就不满足幂等重发条件
+                    contrast: i32::MAX,
                     res: Err("直方图解码超时".into()),
-                    checkpoint: None,
-                    isp_hash: 0,
                 },
             );
-        }
-        if repaint {
             self.ctx.request_repaint();
         }
-    }
-
-    /// Ok(Some(hist)) = 就绪；Ok(None) = 在途（软解中）；Err = 失败文案
-    pub(crate) fn histogram(&self, key: ImgKey) -> Option<&Result<Histogram, String>> {
-        self.done.get(&key).map(|e| &e.res)
-    }
-
-    /// 切条目后清理非当前 key（直方图按 key 即用即弃，不驻留）
-    pub(crate) fn retain(&mut self, keys: &[ImgKey]) {
-        // 在途条目随清理剔除：只清占位（新调度器无记账，在途读跑完的
-        // 迟到回执按占位校验自然丢弃，设计 §19 D6）
-        let before = self.pending.len();
-        self.pending.retain(|k, _| keys.contains(k));
-        let dropped = before - self.pending.len();
-        if dropped > 0 {
-            tracing::warn!("raw 直方图在途条目随清理剔除 {dropped} 路（可重试）");
-        }
-        self.done.retain(|k, _| keys.contains(k));
-        // resolved 缓存同键域收敛（key 即用即弃，探测结果不留孤儿）
-        self.resolved.retain(|k, _| keys.contains(k));
     }
 }
 
@@ -1652,6 +1431,37 @@ pub(crate) fn convert_frame(
     let cp = decode_checkpoint(info, data, isp)?;
     let (img, hist) = replay_contrast(&cp, contrast)?;
     Ok((img, [info.w, info.h], hist))
+}
+
+/// mpv 直方图旁路帧计算（决议 #36，Tier::Hist）：pipe 只含格式转换结构站 +
+/// contrast（增强站 ccm/gamma/denoise/sharpen 与 resize/antiring 全 bypass
+/// ——mpv 画面是原始数据直出未经 ISP 增强，直方图必须与所见同源）。
+/// demosaic **强制线性内核**：仅 Bayer 入口登记 demosaic 站（NV12/yuv/gray
+/// 等走 up→csc 直转，根本无 demosaic）；bayer 命中时直方图统计只需够用的
+/// 色彩还原，gradient 内核的重计算是纯浪费。contrast LUT 注入 pipe 末端站
+/// 执行；不产纹理/checkpoint（mpv 分支无末端重放消费者，contrast 变更重算）
+pub(crate) fn hist_frame(
+    info: &RawFrameInfo,
+    data: &[u8],
+    contrast: i32,
+    isp: &crate::isp::IspConfig,
+) -> Result<Histogram, String> {
+    use crate::isp::{build_pipe, Frame, PixelFormat, Tier};
+    let mut isp = isp.clone();
+    isp.demosaic.algo_str = "bilinear".into();
+    let (px, entry) = pixel_data_from_frame(info, data)?;
+    let pipe = build_pipe(entry, PixelFormat::Rgb8, &isp, Tier::Hist)?;
+    let mut frame = Frame::new(px);
+    frame.contrast_lut = crate::imgview::contrast_lut(contrast);
+    pipe.run(&mut frame, &isp)?;
+    let rgb = frame.take_px().into_rgb8()?;
+    let pixels: Vec<egui::Color32> = rgb
+        .data
+        .chunks_exact(3)
+        .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+        .collect();
+    let img = egui::ColorImage::new([rgb.w as usize, rgb.h as usize], pixels);
+    Ok(Histogram::compute(&img))
 }
 
 /// 读段 + 解码段串接（测试等非发牌路径用；生产 worker 走两段分离
@@ -1823,6 +1633,67 @@ mod tests {
             }
         }
     }
+    /// 决议 #36：hist_frame 走 Tier::Hist 专用 pipe（仅结构站 + contrast），
+    /// 增强站不参与——增强开关 on/off 的 hist 结果必须逐位一致（与
+    /// convert_frame 全量 pipe 形成对照：后者增强开关会改变直方图）
+    #[test]
+    fn hist_frame_增强站不参与_与全量pipe可区分() {
+        let (w, h) = (32u32, 24u32);
+        let mut info = RawFrameInfo { w, h, pixfmt: "gray16le".into(), ..Default::default() };
+        info.frame_bytes = u64::from(w) * u64::from(h) * 2;
+        let data: Vec<u8> = (0..(w * h * 2) as usize)
+            .map(|i| ((i * 37 + (i / 2) as usize * 11) % 256) as u8)
+            .collect();
+        let mut cfg = crate::isp::IspConfig::default();
+        cfg.denoise.bypass = false;
+        cfg.sharpen.bypass = false;
+        let mut off = cfg.clone();
+        off.denoise.bypass = true;
+        off.sharpen.bypass = true;
+        // hist pipe：增强开关不影响结果（增强站根本不登记）
+        let h_on = hist_frame(&info, &data, 0, &cfg).unwrap();
+        let h_off = hist_frame(&info, &data, 0, &off).unwrap();
+        assert_eq!(h_on.ch, h_off.ch, "hist pipe 不应受增强开关影响");
+        // 对照：全量 pipe（convert_frame）增强开关改变直方图（证明两 pipe 可区分）
+        let (img_on, _, hist_on) = convert_frame(&info, &data, 0, &cfg).unwrap();
+        let (img_off, _, hist_off) = convert_frame(&info, &data, 0, &off).unwrap();
+        assert_ne!(hist_on.ch, hist_off.ch, "全量 pipe 增强开关应改变直方图");
+        assert_ne!(img_on.pixels, img_off.pixels);
+        // contrast LUT 生效：contrast=100 与 0 的 hist 直方图不同
+        let h_c = hist_frame(&info, &data, 100, &cfg).unwrap();
+        assert_ne!(h_c.ch, h_on.ch, "hist pipe 的 contrast 站应生效");
+    }
+    /// 决议 #36 补充：bayer 入口的 hist pipe **强制线性 demosaic**（配置的
+    /// gradient 内核被调用侧覆盖）；非 bayer 入口（yuv420，NV12 同族）结构
+    /// 上无 demosaic 站——up420→csc 直转，若误登记 demosaic 会因入口格式
+    /// 不符直接报错，能跑通即证明分流正确
+    #[test]
+    fn hist_frame_bayer强制线性demosaic_非bayer无demosaic站() {
+        let (w, h) = (16u32, 16u32);
+        // bayer：配置 gradient（默认），hist 结果与显式 bilinear 配置一致
+        let mut info =
+            RawFrameInfo { w, h, pixfmt: "bayer_rggb16le".into(), ..Default::default() };
+        info.frame_bytes = u64::from(w) * u64::from(h) * 2;
+        let data: Vec<u8> = (0..(w * h * 2) as usize)
+            .map(|i| ((i * 53 + (i / 2) * 29) % 4096).min(255) as u8)
+            .collect();
+        let cfg = crate::isp::IspConfig::default(); // demosaic algo 默认 gradient
+        let mut lin = cfg.clone();
+        lin.demosaic.algo_str = "bilinear".into();
+        let hg = hist_frame(&info, &data, 0, &cfg).unwrap();
+        let hb = hist_frame(&info, &data, 0, &lin).unwrap();
+        assert_eq!(hg.ch, hb.ch, "hist pipe 应强制 bilinear，配置内核不影响");
+        // 对照：全量 pipe（convert_frame）内核配置生效——gradient ≠ bilinear
+        let (_, _, g) = convert_frame(&info, &data, 0, &cfg).unwrap();
+        let (_, _, b) = convert_frame(&info, &data, 0, &lin).unwrap();
+        assert_ne!(g.ch, b.ch, "全量 pipe 的 demosaic 内核应生效（对照）");
+        // yuv420（NV12 同族）：无 demosaic 站，gradient 配置下也能正常出直方图
+        let mut y = RawFrameInfo { w, h, pixfmt: "yuv420p".into(), ..Default::default() };
+        y.frame_bytes = u64::from(w) * u64::from(h) * 3 / 2;
+        let ydata: Vec<u8> = (0..y.frame_bytes as usize).map(|i| (i % 251) as u8).collect();
+        let hy = hist_frame(&y, &ydata, 0, &cfg).unwrap();
+        assert!(hy.ch[3].iter().any(|&v| v > 0), "yuv420 直方图应有亮度分布");
+    }
     /// 均值统计版探测对噪声/纹理稳健（旧逐像素差分版在这两类数据上会误判
     /// 不可靠）+ 门限无量纲（位深/对齐缩放不变）
     #[test]
@@ -1942,52 +1813,6 @@ mod tests {
         assert!(svc.errs.contains_key(&key), "解码失败应落 errs");
         assert!(!svc.is_pending(key), "失败收尾必须清占位");
         assert_eq!(svc.sched.queued(IoClass::Decode), 0, "调度器无遗留任务");
-    }
-
-    #[test]
-    fn hist_service_非raw与预设错误直落结果() {
-        // 非线程路径即答：标准容器（预设未命中）→"非 raw"；预设配置错
-        // → 预设错误文案。两者不发软解线程，UI 覆盖层直接显示状态
-        let ctx = egui::Context::default();
-        let mut svc = HistService::new(
-            ctx,
-            crate::iosched::IoScheduler::new(&crate::config::IoConfig::default()),
-        );
-        let key: ImgKey = (0, 0);
-        let src = ImageSource::File(std::path::PathBuf::from("nonexistent.bin"));
-        let cfg = crate::config::Config::default();
-
-        // 标准视频名：无 raw 预设命中 → Ok(None)
-        svc.request(key, &src, "movie.mp4", 12345, &cfg, 0);
-        let msg = match svc.histogram(key) {
-            Some(Err(m)) => m.clone(),
-            other => panic!("应直落 Err，实际 {other:?}"),
-        };
-        assert!(msg.contains("非 raw"), "文案应指明非 raw: {msg}");
-
-        // 预设命中但 pixfmt 不在名单 → Err 带预设错误
-        let mut bad = crate::config::Config::default();
-        bad.raw.demux = vec![crate::config::RawDemux {
-            r#match: "*.bin".into(),
-            pixfmt: "notafmt".into(),
-            width: 64,
-            height: 48,
-            fps: 10.0,
-            bit_shift: 0,
-            ..Default::default()
-        }];
-        let key2: ImgKey = (0, 1);
-        svc.request(key2, &src, "sensor.bin", 12345, &bad, 0);
-        let msg = match svc.histogram(key2) {
-            Some(Err(m)) => m.clone(),
-            other => panic!("应直落 Err，实际 {other:?}"),
-        };
-        assert!(msg.contains("raw 预设错误"), "文案应指明预设错误: {msg}");
-
-        // retain 清理非当前 key
-        svc.retain(&[key2]);
-        assert_eq!(svc.histogram(key), None, "retain 应清掉旧 key");
-        assert!(svc.histogram(key2).is_some(), "当前 key 保留");
     }
 
     /// 帧字节 → isp 入口像素：位深元数据 bits = 16 − bit_shift，数据保持
@@ -2483,40 +2308,6 @@ mod tests {
         // 栏关闭：占位清掉（迟到回执将被丢弃）
         svc.retain(&[]);
         assert!(!svc.pending.contains_key(&((9, 0), 3, 0)), "在途占位必须随 retain 清掉");
-        // 直方图服务同款
-        let mut hist = HistService::new(egui::Context::default(), test_sched());
-        let now = Instant::now();
-        hist.pending.insert(
-            (9, 1),
-            HistPend { at: now, decode_at: None, gen: 1, token: 1 },
-        );
-        hist.retain(&[]);
-        assert!(!hist.pending.contains_key(&(9, 1)), "直方图在途剔除同款");
     }
 
-    /// HistService Err 终态：同 contrast 的 Err 不再重试（损坏文件每帧
-    /// 重触发 24MP 软解是死循环）；retain 清理后允许再来
-    #[test]
-    fn hist_err终态_不重试() {
-        let mut svc = HistService::new(egui::Context::default(), test_sched());
-        let cfg = crate::config::Config::default();
-        let src = ImageSource::File(std::path::PathBuf::from("x.mp4"));
-        // 非 raw 文件：直接落 done Err（不发线程、不排队）
-        svc.request((9, 0), &src, "x.mp4", 1000, &cfg, 0);
-        assert!(
-            svc.done
-                .get(&(9, 0))
-                .is_some_and(|e| e.contrast == 0 && e.res.is_err()),
-            "非 raw 应落 Err 终态"
-        );
-        assert!(svc.pending.is_empty());
-        assert_eq!(svc.sched.queued(IoClass::Decode), 0);
-        // 同 contrast 二次请求：幂等返回（不重试）
-        svc.request((9, 0), &src, "x.mp4", 1000, &cfg, 0);
-        assert_eq!(svc.done.len(), 1);
-        assert!(svc.pending.is_empty());
-        // retain 清理（退出直方图覆盖层）→ 可重新探测
-        svc.retain(&[]);
-        assert!(!svc.done.contains_key(&(9, 0)));
-    }
 }

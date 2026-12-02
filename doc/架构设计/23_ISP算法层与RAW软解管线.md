@@ -792,9 +792,15 @@ sequenceDiagram
   （`retain_raw_seqs(&[])`），对比模式同理防止跨模态泄漏；
 - **RawFrameService 去向（落地修正）**：设计稿写"被 ImageService 的 Raw 变体
   吸收"，实际**保留**服务对比模式（`compare_request_raw_frames` 路径不动，见
-  23.5.2 "两个消费者"），只加 `isp_hash` 入幂等守卫与帧陈旧判定；
-  `HistService` 同样保留——它服务 mpv 路径下的直方图需求。三者共用
-  `read_frame_bytes` 与 `build_pipe(...).run(...)`。
+  23.5.2 "两个消费者"），只加 `isp_hash` 入幂等守卫与帧陈旧判定。
+  `HistService` 曾按决议 #35 短暂并入帧链路，**决议 #36（2026-12-02）恢复
+  独立并定型**：mpv 路径画面是原始数据直出（未经 ISP 增强），帧链路的
+  全量 pipe 产物直方图与所见**不同源**——直方图旁路必须走**专用 pipe**
+  （`Tier::Hist`：仅格式转换结构站 + contrast，增强站/resize/antiring 全
+  bypass）。恢复为瘦版 HistService（无 checkpoint/纹理，`hist_frame` 单函数
+  计算），mpv Ctrl+H 直方图与 mpv 显示同源。三条链路（imgview worker /
+  RawFrameService 帧链路 / HistService）共用 `read_frame_bytes` 与
+  `build_pipe(...)`，Tier 各取所需（Raw 全量增强 / Hist 仅末端）。
 
 **per-file contrast 与 ISP 参数的关系**：现有 `contrast_map`（W/S 键）是 RGB 域
 后处理，是 pipe 末端的 `rgb::contrast` 站。它继续走 `RawFrameTex.contrast`
@@ -936,6 +942,7 @@ amount=1.0 / guided_strength=10.0（沿代码现值，非设计稿的 0.5 / 5）
   独立保留）；
 - ✅ `RawFrameService` / `HistService` 持有 `IspConfig`（`with_isp` / `set_isp`，
   与 imgview 同一份参数——决议 #14），UI 热重载同步三处；
+  HistService 的 pipe 用 `Tier::Hist` 档（决议 #36），增强站不参与；
 - ✅ `build_pipe` 四入口（Bayer16 → demosaic → Rgb8 汇合；Yuv420/Yuv400 →
   上采样 → Yuv444 直进 denoise，省一次正 CSC）；结构站恒登记、增强站按
   `[isp.*]` bypass；

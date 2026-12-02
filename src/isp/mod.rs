@@ -288,6 +288,10 @@ pub enum Tier {
     Full,
     /// raw 软解 / encode：不放大，无 antiring
     Raw,
+    /// mpv 播放路径直方图旁路（决议 #36）：mpv 画面是原始数据直出、未经
+    /// ISP 增强，直方图必须与所见同源——仅格式转换结构站 + contrast，
+    /// 增强站（denoise/sharpen/ccm/gamma）与 resize/antiring 全部 bypass
+    Hist,
 }
 
 /// resize 站的调用上下文（屏幕 DPI × 档位倍率、尺寸封顶、像素预算——
@@ -571,6 +575,12 @@ pub fn build_pipe(
     }
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     let mut bypassed: Vec<&'static str> = Vec::new();
+    // 决议 #36（直方图档）：增强链只留结构站 + contrast。denoise/sharpen
+    // 的档位判定归一成 Base（Base 档增强站全 bypass，语义完全吻合）；
+    // ccm/gamma 是纯 config 开关无档位判定，单独短路；resize/antiring
+    // 的 bypass 各自排除 Hist
+    let hist_mode = tier == Tier::Hist;
+    let enhance_tier = if hist_mode { Tier::Base } else { tier };
     // ---- 入口转域：四种 dump 格式各自的结构站 ----
     let mut cur = entry;
     match entry {
@@ -601,15 +611,16 @@ pub fn build_pipe(
         DenoiseAlgo::Bilateral => Box::new(Bilateral),
     };
     let sharpen: Box<dyn Stage> = Box::new(Sharpen);
-    let has_yuv_algo = !denoise.bypass(cfg, tier) || !sharpen.bypass(cfg, tier);
+    let has_yuv_algo =
+        !denoise.bypass(cfg, enhance_tier) || !sharpen.bypass(cfg, enhance_tier);
     let yuv_needed = has_yuv_algo || exit == PixelFormat::Yuv444;
     if cur == PixelFormat::Rgb8 && yuv_needed {
         push(&mut stages, Box::new(csc::rgb8_to_yuv444::Rgb8ToYuv444));
         cur = PixelFormat::Yuv444;
     }
     if cur == PixelFormat::Yuv444 {
-        gate(&mut stages, &mut bypassed, denoise, cfg, tier);
-        gate(&mut stages, &mut bypassed, sharpen, cfg, tier);
+        gate(&mut stages, &mut bypassed, denoise, cfg, enhance_tier);
+        gate(&mut stages, &mut bypassed, sharpen, cfg, enhance_tier);
     }
     if exit == PixelFormat::Yuv444 {
         return Ok(Pipe { entry, exit, tier, stages: stages.into(), bypassed: bypassed.into() });
@@ -618,15 +629,17 @@ pub fn build_pipe(
         push(&mut stages, Box::new(csc::yuv444_to_rgb8::Yuv444ToRgb8));
     }
     // ---- rgb 域：ccm → gamma → resize → antiring → contrast ----
-    for s in [
-        Box::new(Ccm) as Box<dyn Stage>,
-        Box::new(Gamma),
-        Box::new(Resize),
-        Box::new(Antiring),
-        Box::new(Contrast),
-    ] {
-        gate(&mut stages, &mut bypassed, s, cfg, tier);
+    // hist 档：ccm/gamma 强制 bypass（纯 config 开关，无档位判定可借用）
+    if hist_mode {
+        bypassed.push(Ccm.name());
+        bypassed.push(Gamma.name());
+    } else {
+        gate(&mut stages, &mut bypassed, Box::new(Ccm), cfg, tier);
+        gate(&mut stages, &mut bypassed, Box::new(Gamma), cfg, tier);
     }
+    gate(&mut stages, &mut bypassed, Box::new(Resize), cfg, tier);
+    gate(&mut stages, &mut bypassed, Box::new(Antiring), cfg, tier);
+    gate(&mut stages, &mut bypassed, Box::new(Contrast), cfg, tier);
     Ok(Pipe { entry, exit, tier, stages: stages.into(), bypassed: bypassed.into() })
 }
 
