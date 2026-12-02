@@ -23,6 +23,33 @@ fn is_password_err(e: &unrar::error::UnrarError) -> bool {
     e.to_string().to_lowercase().contains("password")
 }
 
+/// 目标条目逐块进度上报（4MB 节流，同 7z copy_with_progress 粒度）。
+/// unrar 的 UCM_PROCESSDATA 每写一块触发一次（块 = 解码器输出窗口，几十 KB
+/// 到数 MB 不等），不节流会让 UI 每秒收到上千条 Progress + repaint 风暴。
+/// 写前先发 (0, size) 骨架让条立即出现；写中按累计字节封顶上报；写完由
+/// 调用方补满量（unrar 不保证末块恰好触到节流边界）
+fn target_progress<'p>(
+    phase: ExtractPhase,
+    base: u64,
+    seg_total: u64,
+    progress: &'p dyn Fn(ExtractPhase, u64, u64),
+) -> impl FnMut(u64) + 'p {
+    let mut done: u64 = 0;
+    let mut last_report: u64 = 0;
+    move |n: u64| {
+        done += n;
+        if done - last_report >= 4 * 1024 * 1024 {
+            let cur = if seg_total > 0 {
+                (base + done).min(seg_total)
+            } else {
+                base + done
+            };
+            progress(phase, cur, seg_total);
+            last_report = done;
+        }
+    }
+}
+
 impl RarVFS {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, VfsError> {
         // 分卷：打开第一个卷（unrar first_part 纯文件名推断，不做 FS 操作；
@@ -156,11 +183,16 @@ impl RarVFS {
                         }
                         // 解压到临时文件再改名：中断不留半截文件被当成有效缓存；
                         // 临时文件名带序号防并发踩踏。
-                        // unrar 的 extract_to 无逐字节回调：写文件前发 0、完成后发
-                        // 全量，UI 能区分"跳过阶段 → 写文件阶段"（字节数不串台）
+                        // 写前发 0 骨架 + 写中逐块（UCM_PROCESSDATA 经 fork 补丁
+                        // 漏出，4MB 节流）+ 写完补满：UI 全程有字节进度
                         progress(ExtractPhase::Target, 0, size);
                         let tmp = super::tmp_path(dest);
-                        open = head.extract_to(&tmp).map_err(|e| {
+                        open = head
+                            .extract_to_with_progress(
+                                &tmp,
+                                &mut target_progress(ExtractPhase::Target, 0, size, progress),
+                            )
+                            .map_err(|e| {
                             std::fs::remove_file(&tmp).ok();
                             if is_password_err(&e) {
                                 VfsError::Password
@@ -486,7 +518,14 @@ impl RarVFS {
             };
             progress(phase, base.min(seg_total), seg_total);
             let tmp = super::tmp_path(&dest);
-            open = head.extract_to(&tmp).map_err(|e| {
+            // 写中逐块上报（fork 补丁漏出 UCM_PROCESSDATA）：base 为段游标起点
+            // （Upstream/Downstream 跨条目累计），Target 的 base=0/total=size
+            open = head
+                .extract_to_with_progress(
+                    &tmp,
+                    &mut target_progress(phase, base, seg_total, progress),
+                )
+                .map_err(|e| {
                 std::fs::remove_file(&tmp).ok();
                 if is_password_err(&e) {
                     VfsError::Password
@@ -513,7 +552,7 @@ impl RarVFS {
                 file_done(ti, &dest); // 锁已释放
                 landed += 1;
             }
-            // 完成后该段推进全量（unrar 无逐字节回调，条目级粒度）
+            // 完成后该段补满量（逐块上报 4MB 节流，末块不一定触到边界）
             match phase {
                 ExtractPhase::Target => progress(ExtractPhase::Target, size, size),
                 ExtractPhase::Upstream => {
@@ -929,6 +968,41 @@ mod tests {
         let data = std::fs::read(&dest).unwrap();
         assert_eq!(data.len(), 50_000);
         assert!(data.iter().all(|&b| b == 9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目标条目进度序列（fork 补丁 extract_to_with_progress 的接入回归）：
+    /// 写前骨架 (0, size) + 写后满量 (size, size) 两点必在（4MB 节流下
+    /// 50KB 夹具无中间值；中间值断言由 unrar 侧 tests/extract_progress.rs
+    /// 用 100MB 多卷条目覆盖）。条目字节数不得串台到 SkipUp 段
+    #[test]
+    fn extract_progress_two_point_sequence() {
+        let arch = crate::smoke::require("rar/test.rar");
+        let dir = scratch("progress");
+        let vfs = RarVFS::open(&arch, None).unwrap();
+        let entries = vfs.list();
+        let dest = dir.join("out.bin");
+        let seq: std::sync::Mutex<Vec<(ExtractPhase, u64, u64)>> = Default::default();
+        vfs.extract_entry(
+            &entries[0],
+            &dest,
+            &std::sync::atomic::AtomicBool::new(false),
+            &|ph, c, t| seq.lock().unwrap().push((ph, c, t)),
+        )
+        .unwrap();
+        let seq = seq.into_inner().unwrap();
+        assert!(
+            seq.contains(&(ExtractPhase::Target, 0, 50_000)),
+            "写前骨架 (0,size) 应上报，实际 {seq:?}"
+        );
+        assert!(
+            seq.contains(&(ExtractPhase::Target, 50_000, 50_000)),
+            "写后满量 (size,size) 应上报，实际 {seq:?}"
+        );
+        assert!(
+            seq.iter().all(|(ph, _, _)| *ph == ExtractPhase::Target),
+            "单目标无前置：全部上报应属 Target 段（字节不串台），实际 {seq:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

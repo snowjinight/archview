@@ -399,8 +399,17 @@ impl App {
                     // 当前活动段 mini bar：固定槽位 140×6 + 2 字段名前缀。
                     // 解压五段顺序推进（跳前置→上游预取→目标→下游），只画
                     // Downstream 会在跳前置/上游预取阶段长时间停 0——用户误以
-                    // 为卡死。倒序找第一个 cur>0 且 t>0 的段（后段开工说明前段
-                    // 完成）；无比值可画时兜底显最近上报段名 + spinner（见下），
+                    // 为卡死。选段规则：
+                    //   ① 倒序找第一个 cur>0 且 t>0 的段（后段开工说明前段
+                    //      完成；cur>0 保证"真在动"，多段交替上报时不会来回
+                    //      闪跳——骨架一次性把全部段标 (0,t)，仅凭 t>0 分不出
+                    //      谁在动）
+                    //   ② 全部段 cur=0（目标刚开工：前段走完、目标段字节还没
+                    //      攒到 4MB 节流边界）→ 取最近上报段 active_phase，
+                    //      t>0 即画（**允许 cur=0**：这正是"刚点了 1GB 视频"
+                    //      的窗口，用户需要看到条已出现、标签已是"目标"，
+                    //      而不是 spinner 让人以为卡在定位）
+                    //   ③ 无比值可画时兜底显最近上报段名 + spinner（见下）
                     // hover 显精确字节进度
                     const PHASE_LABELS: [&str; ExtractPhase::COUNT] =
                         ["定位", "跳过", "上游", "目标", "下游"];
@@ -410,6 +419,9 @@ impl App {
                             active = Some(p);
                             break;
                         }
+                    }
+                    if active.is_none() {
+                        active = j.active_phase.map(|p| p as usize).filter(|&p| j.phases[p].1 > 0);
                     }
                     if let Some(p) = active {
                         let (c, t) = j.phases[p];
@@ -1548,6 +1560,11 @@ impl App {
             // `if overlay_job`（曾误挂在 `if let Some(j) = &self.extract` 上
             // 成为死分支——overlay_job 为 true 蕴含 extract 是 Some，else 永不
             // 执行，媒体区在启动/打开期/无画面态全程白屏无文案，实测截图实锤）
+            // playing 已有目标（视频装载中 / 图片·raw 软解中）不再画垫底占位：
+            // 该文字是给"无画面可挡"态准备的，靠后续 mpv PaintCallback / 图片
+            // mesh 覆盖；raw 软解翻页时两样都没有（mpv 已 stop、游标帧还在
+            // isp pipe 解），若继续画会与 image_view 的"正在解码图片…"标签
+            // 同中心叠加（此标签非覆盖性画面，挡不住垫底文字）
             let text = if let Some(j) = &self.open_job {
                 let name = j
                     .path
@@ -1556,24 +1573,29 @@ impl App {
                     .unwrap_or_default();
                 match &self.open_progress {
                     Some((Some(f), stage)) => {
-                        format!(
+                        Some(format!(
                             "{stage} {:.0}% — {name}",
                             (f.clamp(0.0, 1.0) * 100.0).round()
-                        )
+                        ))
                     }
-                    Some((None, stage)) => format!("{stage} — {name}…"),
-                    None => format!("正在打开 {name}…"),
+                    Some((None, stage)) => Some(format!("{stage} — {name}…")),
+                    None => Some(format!("正在打开 {name}…")),
                 }
+            } else if self.playing.is_some() {
+                // 视频/图片/raw 软解已有目标：占位交给解码标签或画面，不画垫底文字
+                None
             } else if self.archive.is_some() {
-                "点击左侧列表中的视频/图片开始播放".to_string()
+                Some("点击左侧列表中的视频/图片开始播放".to_string())
             } else {
                 // 宽度受 put 矩形（400px）约束，文案需保持单行可容纳
-                "先打开媒体源（ZIP / 7Z / RAR / ISO / 目录 / 视频 / 图片）".to_string()
+                Some("先打开媒体源（ZIP / 7Z / RAR / ISO / 目录 / 视频 / 图片）".to_string())
             };
-            ui.put(
-                egui::Rect::from_center_size(video.center(), egui::vec2(400.0, 30.0)),
-                egui::Label::new(egui::RichText::new(text).weak()).selectable(false),
-            );
+            if let Some(text) = text {
+                ui.put(
+                    egui::Rect::from_center_size(video.center(), egui::vec2(400.0, 30.0)),
+                    egui::Label::new(egui::RichText::new(text).weak()).selectable(false),
+                );
+            }
         }
         // mpv render API 纹理渲染（doc/架构设计/13_渲染架构迁移.md，照搬开源参考实现的
         // PaintCallback 模式）：离屏 FBO ← mpv 绘制 → blit 到 egui 画布。
