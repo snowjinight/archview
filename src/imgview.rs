@@ -1922,7 +1922,7 @@ mod tests {
     fn sharpen_on(amount: f32) -> IspConfig {
         let mut c = IspConfig::OFF;
         c.sharpen = crate::isp::SharpenConfig {
-            enable: true,
+            bypass: false,
             amount,
             sigma: 1.0,
             ..crate::isp::SharpenConfig::default()
@@ -2175,13 +2175,13 @@ mod tests {
 
     #[test]
     fn 降噪独立于锐化开关() {
-        // 锐化关（enable=false）而降噪开时，降噪仍生效——两开关解耦（历史上
-        // 降噪嵌在锐化链里被锐化开关连带关闭，是用户报的 bug）。接线层验证：
+        // 锐化 bypass 而降噪登记时，降噪仍生效——两站解耦（历史上降噪嵌在
+        // 锐化链里被锐化开关连带关闭，是用户报的 bug）。接线层验证：
         // run_isp（decode_any 同一条桥）按 cfg 组 pipe，denoise 站独立登记
         let cfg = {
             let mut c = IspConfig::OFF;
             c.denoise = crate::isp::DenoiseConfig {
-                enable: true,
+                bypass: false,
                 guided_strength: 50.0,
                 guided_radius: 2,
                 ..crate::isp::DenoiseConfig::default()

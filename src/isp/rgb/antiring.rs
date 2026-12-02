@@ -22,14 +22,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AntiringConfig {
-    /// 站开关：依赖锐化链产出的 shoot 掩码做定向——锐化关或曲线关闭时无掩码
-    /// 直通。强边显"肉"或怀疑压细节时可关掉对比
-    pub enable: bool,
+    /// 站 bypass（true = 不登记进 pipe，直通）。依赖锐化链产出的 shoot 掩码
+    /// 做定向——锐化 bypass 或曲线关闭时本站随之强制 bypass（build 期依赖
+    /// 编码）。强边显"肉"或怀疑压细节时可 bypass 掉对比
+    pub bypass: bool,
 }
 
 impl Default for AntiringConfig {
     fn default() -> Self {
-        Self { enable: true }
+        Self { bypass: false }
     }
 }
 
@@ -51,10 +52,11 @@ impl Stage for Antiring {
         PixelFormat::Rgb8
     }
     fn bypass(&self, cfg: &IspConfig, tier: Tier) -> bool {
-        // 仅 full 档（基础档 ×ppp 振铃不可感知，省 O(边缘区) 扫描）
+        // 仅 full 档（基础档 ×ppp 振铃不可感知，省 O(边缘区) 扫描）；
+        // 显式 bypass 或依赖缺失（锐化 bypass / 白边曲线关）均不登记
         tier != Tier::Full
-            || !cfg.antiring.enable
-            || !cfg.sharpen.enable
+            || cfg.antiring.bypass
+            || cfg.sharpen.bypass
             || cfg.sharpen.white_edge_lut().is_none()
     }
     fn skip(&self, frame: &Frame) -> bool {

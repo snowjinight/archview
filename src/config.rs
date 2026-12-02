@@ -1446,6 +1446,12 @@ image_compare_full_resample_enable = false
 
 [isp]
 
+# RAW dump 是否走 ISP 软解管线（总开关，热重载即时生效）：false = 全部
+# RAW（含 bayer）回 mpv rawvideo 现状路径（bayer 为无插值伪色直读）——
+# 切换 ISP on/off 对比效果用；true = 命中预设且软解可解码且分辨率
+# ≤ raw_max_pixels 的 RAW 走软解管线。图片路径不受此键影响
+raw_pipe = true
+
 # 软解分辨率上限（像素数，默认 24M）：raw 软解入口超过此值回退 mpv
 # （阶段 2 路由判据，本期仅占位）
 raw_max_pixels = 24000000
@@ -1453,8 +1459,8 @@ raw_max_pixels = 24000000
 # ---- unsharp 锐化（含白边抑制与 debug dump）----
 [isp.sharpen]
 
-# 站开关
-enable = true
+# 站 bypass（true = 该站不参与管线，直通原图；逐站关闭可单独对比效果）
+bypass = false
 
 # unsharp 强度 amount（0~2）：out = px + amount×(px − blur(px))——差值
 # （原图 − 模糊参照）的放大倍数，正向增强另乘白边抑制比（见 white_edge_
@@ -1465,8 +1471,8 @@ enable = true
 # 降噪留的高频多可锐猛些，降噪猛则锐化收敛，避免锐化把涂抹痕迹放大）：
 #   室内人像（默认）        strength 10   radius 1   amount 1.0
 #   暗光/高ISO（夜景弱光）  strength 15~25  radius 1~2  amount 0.4~0.45
-#   风景/建筑（白天低ISO）  strength 3 或降噪关  radius 1  amount 0.5
-#   漫画/线稿/截图          降噪关（[isp.denoise] enable = false）  amount 0.3~0.4
+#   风景/建筑（白天低ISO）  strength 3 或降噪 bypass  radius 1  amount 0.5
+#   漫画/线稿/截图          降噪关（[isp.denoise] bypass = true）  amount 0.3~0.4
 #   JPEG 重压缩网络图       strength 8~10  radius 2  amount 0.3~0.35
 #   胶片扫描/老照片颗粒     strength 20~30  radius 2  amount 0.3~0.4
 amount = 1.0
@@ -1522,11 +1528,11 @@ dump_y = false
 # dump shoot 白边抑制前后的增强量（差异值，整体 +128 偏移）各一张 bmp
 dump_enhance = false
 
-# ---- 保边降噪（压平坦区噪点不糊边缘；独立于锐化开关）----
+# ---- 保边降噪（压平坦区噪点不糊边缘；独立于锐化 bypass）----
 [isp.denoise]
 
-# 站开关
-enable = true
+# 站 bypass（true = 该站不参与管线，直通；逐站关闭可单独对比效果）
+bypass = false
 
 # 算法切换（两算法参数独立，strength 同量纲可同值对比；非法值回退导向并
 # WARN）：
@@ -1552,17 +1558,19 @@ guided_radius = 1
 # ---- 防振铃（仅高清放大档生效）----
 [isp.antiring]
 
-# 站开关：Lanczos 放大负瓣在强边两侧的过冲/欠冲（Gibbs 振铃）clamp 回源
+# 站 bypass：Lanczos 放大负瓣在强边两侧的过冲/欠冲（Gibbs 振铃）clamp 回源
 # 对应区域逐通道 min/max——域内合法信号恒等映射，越界值必为插值伪像才剪，
-# 锐度无损。依赖锐化链产出的 shoot 掩码做定向（锐化关或曲线关闭时直通）；
-# 与 shoot 白边抑制互补：shoot 治放大前 unsharp 白边，这个治放大时振铃。
-# 强边显"肉"或怀疑压细节时可关掉对比
-enable = true
+# 锐度无损。依赖锐化链产出的 shoot 掩码做定向（锐化 bypass 或曲线关闭时
+# 本站随之强制 bypass）；与 shoot 白边抑制互补：shoot 治放大前 unsharp
+# 白边，这个治放大时振铃。强边显"肉"或怀疑压细节时可 bypass 掉对比
+bypass = false
 
-# ---- CCM 色彩校正矩阵（3×3 + 偏移，默认恒等 = 不改色）----
+# ---- CCM 色彩校正矩阵（3×3 + 偏移）----
 # out_rgb = matrix × in_rgb + offset（逐像素线性变换，raw 软解做传感器
-# → sRGB 校正用；imgview 路径默认恒等直通，站不登记）
+# → sRGB 校正用）。站开关是显式 bypass（与其它站同一语义），矩阵内容与
+# 是否登记正交——默认 bypass = true 不参与管线
 [isp.ccm]
+bypass = true
 matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 offset = [0.0, 0.0, 0.0]
 

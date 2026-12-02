@@ -4,8 +4,10 @@
 //! - 对比视图软解路径（ui/compare.rs）：RawFrameService 软解帧 → egui 纹理。
 //!
 //! 分层定位：媒体能力模块，不含 UI 组合逻辑。像素格式名单与文件名分辨率
-//! 兜底见 crate::config；mpv 侧流层 bit_shift 见 player::stream_cb::ShiftReader
-//! （与本模块 shift_u16_le 同语义，各自独立实现）。
+//! 兜底见 crate::config；mpv 侧流层 bit_shift 见 player::stream_cb::ShiftReader。
+//! 软解路径**不做** bit_shift 位移——帧字节原样构造 isp 入口像素（§23.4：
+//! `bits = 16 − bit_shift` 元数据交 `bayer::demosaic` 站位深归一），像素
+//! 运算全部在 isp pipe（结构站 + `[isp.*]` 增强站 + contrast LUT）。
 
 use crate::config::Config;
 use crate::imgview::{Histogram, ImageSource, ImgKey};
@@ -273,209 +275,105 @@ pub(crate) fn resolve_auto_bayer(r: &mut RawLoad, read: &mut impl std::io::Read)
 }
 
 // ---------------------------------------------------------------------------
-// 像素转换器（纯函数；与 mpv 路径 bit_shift 语义逐位一致）
+// 帧字节 → isp 入口像素（纯函数；不做任何像素运算，位深归一在 isp 站）
 // ---------------------------------------------------------------------------
 
-/// u16 LE 采样流按序配对左移（与 stream_cb::ShiftReader 同语义：12bit 低
-/// 对齐数据左移后高 8 位即有效位；wrapping_shl 高位溢出丢弃即期望语义）
-pub(crate) fn shift_u16_le(data: &mut [u8], shift: u32) {
-    if shift == 0 {
-        return;
-    }
-    for pair in data.chunks_exact_mut(2) {
-        let v = u16::from_le_bytes([pair[0], pair[1]]).wrapping_shl(shift);
-        pair[..].copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-/// nv12 → RGB8（BT.601）。布局：Y 平面 W×H + UV 交错平面（W/2×H/2 对，
-/// 行宽 W 字节）
-pub(crate) fn nv12_to_rgb(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, String> {
-    let yp = w * h;
-    if data.len() < yp + yp / 2 {
-        return Err(format!(
-            "nv12 数据不足：需 {a} 字节，实得 {b}",
-            a = yp * 3 / 2,
-            b = data.len()
-        ));
-    }
-    let (y, uv) = data.split_at(yp);
-    let mut out = Vec::with_capacity(w * h * 3);
-    for row in 0..h {
-        let yrow = &y[row * w..row * w + w];
-        let uvrow = &uv[(row / 2) * w..(row / 2) * w + w];
-        for col in 0..w {
-            let yy = yrow[col] as f32;
-            let u = uvrow[col & !1] as f32 - 128.0;
-            let v = uvrow[(col & !1) + 1] as f32 - 128.0;
-            let r = (yy + 1.402 * v).clamp(0.0, 255.0) as u8;
-            let g = (yy - 0.344136 * u - 0.714136 * v).clamp(0.0, 255.0) as u8;
-            let b = (yy + 1.772 * u).clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[r, g, b]);
+/// 整帧字节 → isp 入口像素格式（§23.4：容器已解、bit_shift 未做、一个
+/// 像素运算都没发生）。`bits = 16 − bit_shift`，数据保持**存储原值**，
+/// 位深归一由 `bayer::demosaic` 站按 bits 一次完成（mpv 路径的位移
+/// workaround 不进软解路径）。nv12 交错 UV 拆为 U/V 独立平面；
+/// gray16le 位深归一在构造 Yuv400 时完成（容器 u8，§23.4 决议 #7）。
+/// 返回 (PixelData, 入口格式)
+pub(crate) fn pixel_data_from_frame(
+    info: &RawFrameInfo,
+    data: &[u8],
+) -> Result<(crate::isp::PixelData, crate::isp::PixelFormat), String> {
+    use crate::isp::plane::{Bayer16, Cfa, Plane, Rgb8, Yuv400, Yuv420};
+    use crate::isp::PixelFormat;
+    let (w, h) = (info.w, info.h);
+    let (wu, hu) = (w as usize, h as usize);
+    let bits = 16u32.saturating_sub(info.bit_shift);
+    let need = |n: usize| -> Result<(), String> {
+        if data.len() < n {
+            Err(format!(
+                "{} 数据不足：需 {n} 字节，实得 {}",
+                info.pixfmt,
+                data.len()
+            ))
+        } else {
+            Ok(())
         }
-    }
-    Ok(out)
-}
-
-/// yuv420p（I420）→ RGB8（BT.601）。布局：Y/U/V 三个独立平面，U/V 各
-/// (W/2)×(H/2)（4:2:0 色度半采样；与 nv12 的差别只在 UV 平面组织——
-/// nv12 交错在同一行，yuv420p 两个独立平面）
-pub(crate) fn yuv420p_to_rgb(w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, String> {
-    let yp = w * h;
-    let cp = (w / 2).max(1) * (h / 2).max(1);
-    if data.len() < yp + cp * 2 {
-        return Err(format!(
-            "yuv420p 数据不足：需 {a} 字节，实得 {b}",
-            a = yp + cp * 2,
-            b = data.len()
-        ));
-    }
-    let (y, rest) = data.split_at(yp);
-    let (u, v) = rest.split_at(cp);
-    let cw = (w / 2).max(1);
-    let mut out = Vec::with_capacity(w * h * 3);
-    for row in 0..h {
-        let yrow = &y[row * w..row * w + w];
-        let urow = &u[(row / 2) * cw..(row / 2) * cw + cw];
-        let vrow = &v[(row / 2) * cw..(row / 2) * cw + cw];
-        for col in 0..w {
-            let yy = yrow[col] as f32;
-            let u = urow[col / 2] as f32 - 128.0;
-            let v = vrow[col / 2] as f32 - 128.0;
-            let r = (yy + 1.402 * v).clamp(0.0, 255.0) as u8;
-            let g = (yy - 0.344136 * u - 0.714136 * v).clamp(0.0, 255.0) as u8;
-            let b = (yy + 1.772 * u).clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[r, g, b]);
+    };
+    let p = info.pixfmt.to_ascii_lowercase();
+    let px = match p.as_str() {
+        "gray" => {
+            need(wu * hu)?;
+            crate::isp::PixelData::Yuv400(Yuv400 { w, h, y: Plane::new(w, h, data[..wu * hu].to_vec()) })
         }
-    }
-    Ok(out)
-}
-
-/// gray 8bit → RGB8
-pub(crate) fn gray8_to_rgb(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() * 3);
-    for &v in data {
-        out.extend_from_slice(&[v, v, v]);
-    }
-    out
-}
-
-/// gray16le（可选 bit_shift）→ RGB8（取高 8 位）
-pub(crate) fn gray16le_to_rgb(data: &[u8], shift: u32) -> Vec<u8> {
-    data.chunks_exact(2)
-        .map(|c| ((u16::from_le_bytes([c[0], c[1]]).wrapping_shl(shift)) >> 8) as u8)
-        .flat_map(|v| [v, v, v])
-        .collect()
-}
-
-/// Bayer 相位 → 通道（0=R, 1=G, 2=B）。layout = [左上, 右上, 左下, 右下]
-fn bayer_channel(layout: &[u8; 4], x: usize, y: usize) -> usize {
-    match (y % 2, x % 2) {
-        (0, 0) => layout[0] as usize,
-        (0, 1) => layout[1] as usize,
-        (1, 0) => layout[2] as usize,
-        _ => layout[3] as usize,
-    }
-}
-
-/// 排列名（rggb/bggr/grbg/gbrg）→ 2×2 相位表
-fn bayer_layout_of(name: &str) -> Option<[u8; 4]> {
-    match name {
-        "rggb" => Some([0, 1, 1, 2]),
-        "bggr" => Some([2, 1, 1, 0]),
-        "grbg" => Some([1, 0, 2, 1]),
-        "gbrg" => Some([1, 2, 0, 1]),
-        _ => None,
-    }
-}
-
-/// 每相位 × 每通道的插值偏移表：dx,dy ∈ [-2,2] 中该相位处为目标通道的
-/// 位置，权重 = 1/距离²（双线性近邻加权；边缘 clamp 由取样时处理）
-fn bayer_offsets(layout: &[u8; 4]) -> [Vec<Vec<(isize, isize, f32)>>; 4] {
-    let mut out: [Vec<Vec<(isize, isize, f32)>>; 4] =
-        std::array::from_fn(|_| vec![Vec::new(), Vec::new(), Vec::new()]);
-    for pr in 0..2usize {
-        for pc in 0..2usize {
-            let phase = pr * 2 + pc;
-            for c in 0..3usize {
-                let mut v = Vec::new();
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
-                        let d2 = dx * dx + dy * dy;
-                        if d2 == 0 {
-                            continue;
-                        }
-                        let ch = bayer_channel(
-                            layout,
-                            (pc as isize + dx).rem_euclid(2) as usize,
-                            (pr as isize + dy).rem_euclid(2) as usize,
-                        );
-                        if ch == c {
-                            v.push((dx, dy, 1.0 / d2 as f32));
-                        }
+        "gray16le" => {
+            need(wu * hu * 2)?;
+            let y: Vec<u8> = data[..wu * hu * 2]
+                .chunks_exact(2)
+                .map(|c| crate::isp::csc::up400_to_444::gray16_to_y8(u16::from_le_bytes([c[0], c[1]]), bits))
+                .collect();
+            crate::isp::PixelData::Yuv400(Yuv400 { w, h, y: Plane::new(w, h, y) })
+        }
+        "nv12" | "yuv420p" => {
+            let yp = wu * hu;
+            let cw = (wu / 2).max(1);
+            let ch = (hu / 2).max(1);
+            let cp = cw * ch;
+            need(yp + cp * 2)?;
+            let (y, rest) = data.split_at(yp);
+            // nv12：UV 交错（行宽 w 字节，U 偶 V 奇）；yuv420p：U/V 独立平面
+            let (u, v): (Vec<u8>, Vec<u8>) = if p == "nv12" {
+                let mut u = Vec::with_capacity(cp);
+                let mut v = Vec::with_capacity(cp);
+                for row in 0..ch {
+                    let uvrow = &rest[row * wu..row * wu + cw * 2];
+                    for pair in uvrow.chunks_exact(2) {
+                        u.push(pair[0]);
+                        v.push(pair[1]);
                     }
                 }
-                out[phase][c] = v;
-            }
+                (u, v)
+            } else {
+                let (u, v) = rest.split_at(cp);
+                (u[..cp].to_vec(), v[..cp].to_vec())
+            };
+            crate::isp::PixelData::Yuv420(Yuv420 {
+                w,
+                h,
+                y: Plane::new(w, h, y[..yp].to_vec()),
+                u: Plane::new(cw as u32, ch as u32, u),
+                v: Plane::new(cw as u32, ch as u32, v),
+            })
         }
-    }
-    out
-}
-
-/// bayer 16bit LE（可选 bit_shift）→ RGB8。双线性 debayer：自有通道直采，
-/// 其余通道按相位偏移表加权平均（对比场景要求各栏转换一致，不做色彩
-/// 科学级精度）
-pub(crate) fn bayer16le_to_rgb(
-    w: usize,
-    h: usize,
-    data: &[u8],
-    layout: &[u8; 4],
-    shift: u32,
-) -> Result<Vec<u8>, String> {
-    if data.len() < w * h * 2 {
-        return Err(format!(
-            "bayer 数据不足：需 {need} 字节，实得 {got}",
-            need = w * h * 2,
-            got = data.len()
-        ));
-    }
-    let samples: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]).wrapping_shl(shift))
-        .collect();
-    let offs = bayer_offsets(layout);
-    let at = |x: isize, y: isize| -> u16 {
-        let x = x.clamp(0, w as isize - 1) as usize;
-        let y = y.clamp(0, h as isize - 1) as usize;
-        samples[y * w + x]
+        // rgb24 = 逐像素 R,G,B 字节序，与 egui::Color32::from_rgb 同序——直通
+        "rgb24" => {
+            need(wu * hu * 3)?;
+            crate::isp::PixelData::Rgb8(Rgb8::new(w, h, data[..wu * hu * 3].to_vec()))
+        }
+        p if p.starts_with("bayer_") && p.ends_with("16le") => {
+            let name = &p["bayer_".len()..p.len() - "16le".len()];
+            let layout = Cfa::parse(name).ok_or_else(|| format!("未知 bayer 排列: {name}"))?;
+            need(wu * hu * 2)?;
+            let s: Vec<u16> = data[..wu * hu * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            crate::isp::PixelData::Bayer16(Bayer16 { w, h, layout, bits, data: Plane::new(w, h, s) })
+        }
+        _ => {
+            return Err(format!(
+                "暂不支持软解该格式：{}（支持 nv12 / yuv420p / rgb24 / gray / \
+                 gray16le / bayer*_16le）",
+                info.pixfmt
+            ))
+        }
     };
-    let mut out = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        for x in 0..w {
-            let phase = (y % 2) * 2 + x % 2;
-            for c in 0..3usize {
-                let own = bayer_channel(layout, x, y) == c;
-                let v = if own {
-                    samples[y * w + x]
-                } else {
-                    let (mut sum, mut wsum) = (0f32, 0f32);
-                    for &(dx, dy, wt) in &offs[phase][c] {
-                        sum += at(x as isize + dx, y as isize + dy) as f32 * wt;
-                        wsum += wt;
-                    }
-                    if wsum > 0.0 {
-                        (sum / wsum) as u16
-                    } else {
-                        // 病态小图：该相位无该通道邻点 → 灰度兜底
-                        samples[y * w + x]
-                    }
-                };
-                let b = (v >> 8) as u8;
-                out.push(b);
-            }
-        }
-    }
-    Ok(out)
+    let fmt = px.format();
+    Ok((px, fmt))
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +560,9 @@ pub(crate) struct RawFrameService {
     /// 不缓存则每次探针点击 / 每帧解码都重跑一遍（多栏对比一次点击 ×N 份）。
     /// 探针与帧解码两条链共用；retain 随窗口清理
     resolved: HashMap<ImgKey, String>,
+    /// 全局 ISP 参数（config `[isp]`，热重载经 [`Self::set_isp`] 同步）：
+    /// raw 软解与 imgview 共用同一份（决议 #14），worker 按 clone 跑 pipe
+    isp: crate::isp::IspConfig,
     ctx: egui::Context,
 }
 
@@ -685,8 +586,20 @@ impl RawFrameService {
             errs: HashMap::new(),
             probes: HashMap::new(),
             resolved: HashMap::new(),
+            isp: crate::isp::IspConfig::default(),
             ctx,
         }
+    }
+
+    /// 热重载 ISP 参数（config 变更时 UI 层调用）：在途请求按旧参数完成
+    /// 并落缓存，下一帧请求按新参数重解
+    pub(crate) fn set_isp(&mut self, isp: crate::isp::IspConfig) {
+        self.isp = isp;
+    }
+
+    pub(crate) fn with_isp(mut self, isp: crate::isp::IspConfig) -> Self {
+        self.isp = isp;
+        self
     }
 
     /// 请求解码第 idx 帧（幂等；idx 按栏帧数钳制）。contrast = per-file 显示
@@ -871,15 +784,16 @@ impl RawFrameService {
                         tracing::debug!("迟到 FrameBuffer 丢弃（已剔除）{key:?} f{idx}");
                         continue;
                     }
-                    // 解码段纯 CPU worker spawn（设计 §19 D3）：bit_shift +
-                    // 色彩转换 + contrast LUT + 直方图（O(像素)）
+                    // 解码段纯 CPU worker spawn（设计 §19 D3）：isp pipe
+                    // （结构站 + 增强站 + contrast LUT）+ 直方图（O(像素)）
                     let tx = self.tx.clone();
                     let ctx2 = self.ctx.clone();
+                    let isp = self.isp.clone();
                     let r = std::thread::Builder::new()
                         .name("rawcvt".into())
                         .spawn(move || {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || convert_frame(&info, data, contrast),
+                                || convert_frame(&info, &data, contrast, &isp),
                             ))
                             .map_err(|_| "raw 帧解码线程 panic".to_string())
                             .and_then(|r| r);
@@ -1093,6 +1007,8 @@ pub(crate) struct HistService {
     resolved: HashMap<ImgKey, String>,
     /// 已就绪结果（Ok=直方图 / Err=确定性失败文案，不重试）
     done: HashMap<ImgKey, HistEntry>,
+    /// 全局 ISP 参数：直方图与显示帧同 pipe 同参数（§23.5.3 不变量）
+    isp: crate::isp::IspConfig,
     ctx: egui::Context,
 }
 
@@ -1107,8 +1023,18 @@ impl HistService {
             sub_seq: 1,
             resolved: HashMap::new(),
             done: HashMap::new(),
+            isp: crate::isp::IspConfig::default(),
             ctx,
         }
+    }
+
+    pub(crate) fn set_isp(&mut self, isp: crate::isp::IspConfig) {
+        self.isp = isp;
+    }
+
+    pub(crate) fn with_isp(mut self, isp: crate::isp::IspConfig) -> Self {
+        self.isp = isp;
+        self
     }
 
     /// 确保当前 key 的直方图在途（幂等；contrast 变化视为陈旧自动重算）。
@@ -1260,16 +1186,17 @@ impl HistService {
                     if let Some(p) = self.pending.get_mut(&key) {
                         p.decode_at = Some(Instant::now());
                     }
-                    // 解码段纯 CPU worker spawn（设计 §19 D3）：bit_shift +
-                    // 色彩转换 + contrast LUT + 直方图（LUT 先落显示像素再
-                    // 统计，直方图与屏幕显示逐位一致）
+                    // 解码段纯 CPU worker spawn（设计 §19 D3）：isp pipe +
+                    // contrast LUT + 直方图（LUT 落显示像素再统计，直方图
+                    // 与屏幕显示逐位一致）
                     let tx = self.tx.clone();
                     let ctx2 = self.ctx.clone();
+                    let isp = self.isp.clone();
                     let r = std::thread::Builder::new()
                         .name("rawhist".into())
                         .spawn(move || {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                convert_frame(&info, data, contrast).map(|(_, _, hist)| hist)
+                                convert_frame(&info, &data, contrast, &isp).map(|(_, _, hist)| hist)
                             }))
                             .map_err(|_| "raw 直方图线程 panic".to_string())
                             .and_then(|r| r);
@@ -1452,47 +1379,33 @@ fn read_frame_bytes(
     Ok((data, resolved))
 }
 
-/// 解码段（纯 CPU，源字节已在内存）：bit_shift 位移 + 色彩空间转换 +
-/// contrast LUT（n≠0 时先落显示像素）+ 直方图统计（显示帧与直方图同源）。
-/// raw 帧软解与直方图两个消费者共用
+/// 解码段（纯 CPU，源字节已在内存）：帧字节 → isp 入口像素 →
+/// `build_pipe(entry, Rgb8, cfg, Tier::Raw).run`（结构站 + `[isp.*]` 增强站
+/// + per-file contrast LUT）+ 直方图统计（显示帧与直方图同源）。
+/// raw 帧软解与直方图两个消费者共用同一 pipe 同一份参数（决议 #14）。
+/// 不做 bit_shift 位移——`bits = 16 − bit_shift` 元数据交 isp 站（§23.4）
 fn convert_frame(
     info: &RawFrameInfo,
-    mut data: Vec<u8>,
+    data: &[u8],
     contrast: i32,
+    isp: &crate::isp::IspConfig,
 ) -> Result<(egui::ColorImage, [u32; 2], Histogram), String> {
-    if info.bit_shift > 0 {
-        shift_u16_le(&mut data, info.bit_shift);
-    }
+    use crate::isp::{build_pipe, Frame, PixelFormat, Tier};
+    let (px, entry) = pixel_data_from_frame(info, data)?;
     let (w, h) = (info.w as usize, info.h as usize);
-    let pixfmt = info.pixfmt.to_ascii_lowercase();
-    let rgb = match pixfmt.as_str() {
-        "gray" => Ok(gray8_to_rgb(&data)),
-        "gray16le" => Ok(gray16le_to_rgb(&data, 0)),
-        "nv12" => nv12_to_rgb(w, h, &data),
-        "yuv420p" => yuv420p_to_rgb(w, h, &data),
-        // rgb24 = 逐像素 R,G,B 字节序，与 egui::Color32::from_rgb 同序——直通
-        "rgb24" => Ok(data),
-        p if p.starts_with("bayer_") && p.ends_with("16le") => {
-            let name = &p["bayer_".len()..p.len() - "16le".len()];
-            bayer_layout_of(name)
-                .ok_or_else(|| format!("未知 bayer 排列: {name}"))
-                .and_then(|layout| bayer16le_to_rgb(w, h, &data, &layout, 0))
-        }
-        _ => Err(format!(
-            "暂不支持软解该格式：{}（支持 nv12 / yuv420p / rgb24 / gray / \
-             gray16le / bayer*_16le）",
-            info.pixfmt
-        )),
-    }?;
+    let pipe = build_pipe(entry, PixelFormat::Rgb8, isp, Tier::Raw)?;
+    let mut frame = Frame::new(px);
+    frame.contrast_lut = crate::imgview::contrast_lut(contrast);
+    // 预设级 Bayer 参数：阶段 3 接 config，当前默认（gradient）
+    frame.raw_isp = Some(crate::isp::RawIspParams::default());
+    pipe.run(&mut frame, isp)?;
+    let rgb = frame.take_px().into_rgb8()?;
     let pixels: Vec<egui::Color32> = rgb
+        .data
         .chunks_exact(3)
         .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
         .collect();
-    let mut img = egui::ColorImage::new([w, h], pixels);
-    // contrast LUT 先落显示像素、直方图统计 LUT 后像素（与纹理同源）
-    if let Some(l) = crate::imgview::contrast_lut(contrast) {
-        crate::imgview::apply_contrast(&mut img, &l);
-    }
+    let img = egui::ColorImage::new([w, h], pixels);
     let hist = Histogram::compute(&img);
     Ok((img, [info.w, info.h], hist))
 }
@@ -1507,7 +1420,7 @@ fn decode_raw_frame(
 ) -> Result<(egui::ColorImage, [u32; 2]), String> {
     let mut info = info.clone();
     let (data, _) = read_frame_bytes(source, &mut info, frame_idx)?;
-    convert_frame(&info, data, 0).map(|(img, native, _)| (img, native))
+    convert_frame(&info, &data, 0, &crate::isp::IspConfig::OFF).map(|(img, native, _)| (img, native))
 }
 
 /// 像素探针读数（Alt+点击 raw 栏）：按格式解析采样点的**存储原值**——
@@ -1607,7 +1520,7 @@ fn probe_raw_pixel(
         }
         p if p.starts_with("bayer_") && p.ends_with("16le") => {
             let name = &p["bayer_".len()..p.len() - "16le".len()];
-            bayer_layout_of(name).ok_or_else(|| format!("未知 bayer 排列: {name}"))?;
+            crate::isp::plane::Cfa::parse(name).ok_or_else(|| format!("未知 bayer 排列: {name}"))?;
             let (bx, by) = (x & !1, y & !1);
             let row0 = read_at(((by * w + bx) * 2) as u64, 4)?;
             let row1 = read_at((((by + 1) * w + bx) * 2) as u64, 4)?;
@@ -1816,21 +1729,73 @@ mod tests {
         assert!(svc.histogram(key2).is_some(), "当前 key 保留");
     }
 
+    /// 帧字节 → isp 入口像素：位深元数据 bits = 16 − bit_shift，数据保持
+    /// 存储原值（12bit 低对齐 0x0ABC 原样进 Bayer16，不做位移——位深
+    /// 归一在 demosaic 站）
     #[test]
-    fn shift_u16_le_12bit低对齐左移4() {
-        // 12bit 低对齐样本 0x0ABC 左移 4 = 0xABC0（高 8 位即有效位 0xAB）
-        let mut d = 0x0ABCu16.to_le_bytes().to_vec();
-        shift_u16_le(&mut d, 4);
-        assert_eq!(d, 0xABC0u16.to_le_bytes().to_vec());
-        let v = u16::from_le_bytes([d[0], d[1]]);
-        assert_eq!(v >> 8, 0xAB);
+    fn pixel_data_from_frame_bayer原值与bits() {
+        let info = RawFrameInfo {
+            w: 2,
+            h: 1,
+            pixfmt: "bayer_rggb16le".into(),
+            fps: 10.0,
+            bit_shift: 4,
+            auto_bayer: false,
+            frame_bytes: 8,
+            frame_count: 1,
+        };
+        let d: Vec<u8> = [0x0ABCu16, 0x1234].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (px, fmt) = pixel_data_from_frame(&info, &d).unwrap();
+        assert_eq!(fmt, crate::isp::PixelFormat::Bayer16);
+        match px {
+            crate::isp::PixelData::Bayer16(b) => {
+                assert_eq!(b.bits, 12);
+                assert_eq!(b.layout, crate::isp::plane::Cfa::Rggb);
+                assert_eq!(b.data.data, vec![0x0ABC, 0x1234], "存储原值不位移");
+            }
+            o => panic!("应 Bayer16，实得 {:?}", o.format()),
+        }
+        // 数据不足报错（需 4 字节只给 2）
+        assert!(pixel_data_from_frame(&info, &d[..2]).is_err());
+        // 未知排列
+        let bad = RawFrameInfo { pixfmt: "bayer_xyzw16le".into(), ..info };
+        assert!(pixel_data_from_frame(&bad, &d).is_err());
     }
 
+    /// gray / gray16le → Yuv400：8bit 原值直通；16bit 按 bits 归一取高 8 位
     #[test]
-    fn gray8_roundtrip() {
-        let d = vec![0u8, 128, 255];
-        let rgb = gray8_to_rgb(&d);
-        assert_eq!(rgb, vec![0, 0, 0, 128, 128, 128, 255, 255, 255]);
+    fn pixel_data_from_frame_gray400() {
+        let info = RawFrameInfo {
+            w: 3,
+            h: 1,
+            pixfmt: "gray".into(),
+            fps: 10.0,
+            bit_shift: 0,
+            auto_bayer: false,
+            frame_bytes: 3,
+            frame_count: 1,
+        };
+        let (px, fmt) = pixel_data_from_frame(&info, &[0u8, 128, 255]).unwrap();
+        assert_eq!(fmt, crate::isp::PixelFormat::Yuv400);
+        match px {
+            crate::isp::PixelData::Yuv400(g) => assert_eq!(g.y.data, vec![0, 128, 255]),
+            o => panic!("应 Yuv400，实得 {:?}", o.format()),
+        }
+        // gray16le 16bit：0xABCD → 0xAB
+        let g16 = RawFrameInfo { pixfmt: "gray16le".into(), frame_bytes: 6, ..info };
+        let d: Vec<u8> = [0xABCDu16, 0x0ABC, 0xFFFF].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (px, _) = pixel_data_from_frame(&g16, &d).unwrap();
+        match px {
+            crate::isp::PixelData::Yuv400(g) => assert_eq!(g.y.data, vec![0xAB, 0x0A, 0xFF]),
+            o => panic!("应 Yuv400，实得 {:?}", o.format()),
+        }
+        // gray16le 12bit（bit_shift=4）：0x0ABC << 4 >> 8 = 0xAB（修 §23.4 的旧 shift 丢失）
+        let g12 = RawFrameInfo { bit_shift: 4, ..g16 };
+        let (px, _) = pixel_data_from_frame(&g12, &d).unwrap();
+        match px {
+            crate::isp::PixelData::Yuv400(g) => assert_eq!(g.y.data, vec![0xFF, 0xAB, 0xFF]),
+            o => panic!("应 Yuv400，实得 {:?}", o.format()),
+        }
     }
 
     /// 探针读数 = 文件存储原值（未位移未转换）+ 按格式取数位置正确：
@@ -2003,104 +1968,115 @@ mod tests {
 
     /// yuv420p 软解：独立 UV 平面取样正确（4×2，Y/U/V 平面偏移与色度
     /// 半采样索引）；中性色无色偏（Y=128, U=V=128 → 灰）
+    /// yuv420p / nv12 → Yuv420：独立 UV 平面 vs 交错 UV 拆分，取样语义相同
     #[test]
-    fn yuv420p_to_rgb_独立uv平面() {
-        // Y 平面 8B：仅 (2,0)=255，其余 0；U=[128, 200]，V=[128, 128]
-        let (w, h) = (4usize, 2usize);
+    fn pixel_data_from_frame_420两种布局() {
+        // 4×2：Y 8B + U 2B + V 2B；U=[128,200]、V=[128,128]
+        let info = RawFrameInfo {
+            w: 4,
+            h: 2,
+            pixfmt: "yuv420p".into(),
+            fps: 10.0,
+            bit_shift: 0,
+            auto_bayer: false,
+            frame_bytes: 12,
+            frame_count: 1,
+        };
         let mut d = vec![0u8; 12];
         d[2] = 255;
         d[8] = 128;
         d[9] = 200;
         d[10] = 128;
         d[11] = 128;
-        let rgb = yuv420p_to_rgb(w, h, &d).unwrap();
-        // 3 字节/像素：行 0 = [黑(0,0), 黑, 白偏蓝, 白偏蓝]、行 1 全黑
-        // (2,0)：Y=255, u=200-128=72, v=0 → r=255, g=255-0.344136*72≈230, b=255
-        assert_eq!(&rgb[0..3], &[0, 0, 0]);
-        assert_eq!(&rgb[6..9], &[255, 230, 255], "U 平面独立取样");
-        assert_eq!(&rgb[12..15], &[0, 0, 0], "行 1 复用同一色度行");
-        // 中性灰：全 Y=128, U=V=128 → (128,128,128)
-        let d = vec![128u8; 12];
-        let rgb = yuv420p_to_rgb(w, h, &d).unwrap();
-        assert!(rgb.chunks_exact(3).all(|c| c == [128, 128, 128]));
-        // 数据不足报错
-        assert!(yuv420p_to_rgb(w, h, &d[..11]).is_err());
+        let (px, fmt) = pixel_data_from_frame(&info, &d).unwrap();
+        assert_eq!(fmt, crate::isp::PixelFormat::Yuv420);
+        let yuv = match px {
+            crate::isp::PixelData::Yuv420(y) => y,
+            o => panic!("应 Yuv420，实得 {:?}", o.format()),
+        };
+        assert_eq!((yuv.u.w, yuv.u.h), (2, 1));
+        assert_eq!(yuv.u.data, vec![128, 200], "yuv420p U 独立平面");
+        assert_eq!(yuv.v.data, vec![128, 128]);
+        // 数据不足
+        assert!(pixel_data_from_frame(&info, &d[..11]).is_err());
+        // nv12：同一字节流按交错解读 [U0 V0 U1 V1] = [128,200,128,128]
+        // → U=[128,128]、V=[200,128]（偶位进 U、奇位进 V）
+        let nv = RawFrameInfo { pixfmt: "nv12".into(), ..info };
+        let (px, _) = pixel_data_from_frame(&nv, &d).unwrap();
+        let yuv = match px {
+            crate::isp::PixelData::Yuv420(y) => y,
+            o => panic!("应 Yuv420，实得 {:?}", o.format()),
+        };
+        assert_eq!(yuv.u.data, vec![128, 128], "nv12 交错拆 U（偶位）");
+        assert_eq!(yuv.v.data, vec![200, 128], "nv12 交错拆 V（奇位）");
+        assert_eq!(yuv.y.data[2], 255);
     }
 
+    /// rgb24 → Rgb8 零拷贝直通（R,G,B 字节序）
     #[test]
-    fn nv12_中性灰零色偏() {
-        // Y=128, U=V=128 → RGB ≈ (128,128,128)
-        let w = 2usize;
-        let h = 2usize;
-        let mut d = vec![128u8; w * h]; // Y
-        d.extend(vec![128u8; w * h / 2]); // UV
-        let rgb = nv12_to_rgb(w, h, &d).unwrap();
-        assert_eq!(rgb.len(), w * h * 3);
-        for px in rgb.chunks_exact(3) {
-            assert!((px[0] as i32 - 128).abs() <= 1 && (px[1] as i32 - 128).abs() <= 1);
+    fn pixel_data_from_frame_rgb24直通() {
+        let info = RawFrameInfo {
+            w: 2,
+            h: 1,
+            pixfmt: "rgb24".into(),
+            fps: 10.0,
+            bit_shift: 0,
+            auto_bayer: false,
+            frame_bytes: 6,
+            frame_count: 1,
+        };
+        let (px, fmt) = pixel_data_from_frame(&info, &[10, 20, 30, 1, 2, 3]).unwrap();
+        assert_eq!(fmt, crate::isp::PixelFormat::Rgb8);
+        match px {
+            crate::isp::PixelData::Rgb8(r) => assert_eq!(r.data, vec![10, 20, 30, 1, 2, 3]),
+            o => panic!("应 Rgb8，实得 {:?}", o.format()),
         }
+        assert!(pixel_data_from_frame(&info, &[1, 2, 3]).is_err());
     }
 
+    /// convert_frame 走 isp pipe（全关配置 = 仅结构站）：各格式 → ColorImage
+    /// 中性灰零色偏、尺寸正确；bayer 12bit 低对齐 2000 → 125 灰
     #[test]
-    fn nv12_色度偏移方向正确() {
-        // U=0（Cb=-128）、V=0（Cr=-128）：BT.601 下 G 大幅抬升、R/B 压到 0
-        let w = 2usize;
-        let h = 2usize;
-        let mut d = vec![128u8; w * h];
-        d.extend(vec![0u8; w * h / 2]);
-        let rgb = nv12_to_rgb(w, h, &d).unwrap();
-        let px = &rgb[..3];
-        assert!(px[1] > px[0] && px[1] > px[2], "G 应最大: {px:?}");
-    }
-
-    #[test]
-    fn gray16le_取高8位() {
-        let d = 0xABCDu16.to_le_bytes().to_vec();
-        let rgb = gray16le_to_rgb(&d, 0);
-        assert_eq!(rgb[0], 0xAB);
-    }
-
-    #[test]
-    fn bayer_rggb_自有通道直采() {
-        // 4x4 RGGB：纯红场（R=0xFFFF，其余 0）→ 输出 R 满值
-        let w = 4usize;
-        let h = 4usize;
-        let mut data = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                let ch = bayer_channel(&[0, 1, 1, 2], x, y);
-                let v = if ch == 0 { 0xFFFFu16 } else { 0u16 };
-                data.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let rgb = bayer16le_to_rgb(w, h, &data, &[0, 1, 1, 2], 0).unwrap();
-        // 中心像素 (1,1) 是 G 位置：R 由邻近 R 平均（非零），B 为 0 邻域
-        let px = &rgb[(1 * w + 1) * 3..(1 * w + 1) * 3 + 3];
-        assert!(px[0] > 0, "R 插值应非零: {px:?}");
-        // (0,0) 是 R 位置：R 直采满值
-        let px00 = &rgb[..3];
-        assert_eq!(px00[0], 255);
-    }
-
-    #[test]
-    fn bayer_四排列相位表互异() {
-        let layouts: [&[u8; 4]; 4] = [&[0, 1, 1, 2], &[2, 1, 1, 0], &[1, 0, 2, 1], &[1, 2, 0, 1]];
-        for l in layouts {
-            // 每相位四通道表覆盖 RGB 且 G 恰两个
-            for pr in 0..2 {
-                for pc in 0..2 {
-                    let mut cnt = [0usize; 3];
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            cnt[bayer_channel(l, pc + dx, pr + dy)] += 1;
-                        }
-                    }
-                    assert_eq!(cnt[1], 2, "G 应恰 2 个");
-                    assert_eq!(cnt[0], 1);
-                    assert_eq!(cnt[2], 1);
-                }
-            }
-        }
+    fn convert_frame_四格式经pipe出灰() {
+        let cfg = crate::isp::IspConfig::OFF;
+        let mk = |pixfmt: &str, w: u32, h: u32, fb: u64| RawFrameInfo {
+            w,
+            h,
+            pixfmt: pixfmt.into(),
+            fps: 10.0,
+            bit_shift: if pixfmt.contains("16le") { 4 } else { 0 },
+            auto_bayer: false,
+            frame_bytes: fb,
+            frame_count: 1,
+        };
+        // bayer_rggb16le 12bit：16×16 全 2000 → (125,125,125)
+        let d: Vec<u8> = vec![2000u16; 256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (img, native, _) = convert_frame(&mk("bayer_rggb16le", 16, 16, 512), &d, 0, &cfg).unwrap();
+        assert_eq!(native, [16, 16]);
+        assert_eq!(img.size, [16, 16]);
+        assert!(img.pixels.iter().all(|p| p.to_array() == [125, 125, 125, 255]));
+        // nv12 2×2 中性灰 → 128
+        let d = vec![128u8; 6];
+        let (img, _, _) = convert_frame(&mk("nv12", 2, 2, 6), &d, 0, &cfg).unwrap();
+        assert!(img.pixels.iter().all(|p| p.to_array() == [128, 128, 128, 255]));
+        // yuv420p 4×2：(2,0) Y=255 U=200 V=128 → 白偏蓝（与旧 yuv420p_to_rgb 断言一致）
+        let mut d = vec![0u8; 12];
+        d[2] = 255;
+        d[9] = 200;
+        d[10] = 128;
+        d[11] = 128;
+        let (img, _, _) = convert_frame(&mk("yuv420p", 4, 2, 12), &d, 0, &cfg).unwrap();
+        let p = img.pixels[2].to_array();
+        assert!(p[0] >= 254 && (225..=235).contains(&p[1]) && p[2] >= 254, "(2,0) 应白偏蓝: {p:?}");
+        // gray16le 12bit 低对齐（mk 对 16le 设 bit_shift=4）：0x0ABC << 4 >> 8 = 0xAB
+        // （修 §23.4 指出的旧路径 shift 丢失：同文件 mpv/软解两侧显示一致）
+        let d = 0x0ABCu16.to_le_bytes().to_vec();
+        let (img, _, _) = convert_frame(&mk("gray16le", 1, 1, 2), &d, 0, &cfg).unwrap();
+        assert_eq!(img.pixels[0].to_array(), [0xAB, 0xAB, 0xAB, 255]);
+        // contrast LUT 经 pipe 末端 contrast 站生效（n=1 增强对比：128 锚点不动）
+        let d = vec![128u8; 6];
+        let (img, _, _) = convert_frame(&mk("nv12", 2, 2, 6), &d, 1, &cfg).unwrap();
+        assert!(img.pixels.iter().all(|p| p.to_array()[1] == 128), "锚点 128 不动");
     }
 
     #[test]

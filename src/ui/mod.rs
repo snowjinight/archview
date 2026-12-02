@@ -611,12 +611,12 @@ impl App {
         );
         tracing::info!(
             "[isp] 锐化 {} amount {:.2} σ{:.1} | 降噪 {} {} | 防振铃 {}",
-            if cfg.isp.sharpen.enable { "开" } else { "关" },
+            if cfg.isp.sharpen.bypass { "关" } else { "开" },
             cfg.isp.sharpen.amount,
             cfg.isp.sharpen.sigma,
-            if cfg.isp.denoise.enable { "开" } else { "关" },
+            if cfg.isp.denoise.bypass { "关" } else { "开" },
             cfg.isp.denoise.algo_str,
-            if cfg.isp.antiring.enable { "开" } else { "关" },
+            if cfg.isp.antiring.bypass { "关" } else { "开" },
         );
         let img_cap = cfg.image.image_cache_count.max(1);
         // per-file 显示对比度（W/S 快捷键）：App 与 ImageService 共享同一
@@ -645,7 +645,7 @@ impl App {
                 orig_budget,
                 io.clone(),
             )
-            .with_isp(isp_cfg),
+            .with_isp(isp_cfg.clone()),
             img_fallback: std::collections::HashSet::new(),
             img_view: ImgView::default(),
             img_viewport: egui::Rect::NOTHING,
@@ -696,9 +696,9 @@ impl App {
             encode_dialog: None,
             encode_job: None,
             compare: None,
-            rawdec: RawFrameService::new(cc.egui_ctx.clone(), io.clone()),
+            rawdec: RawFrameService::new(cc.egui_ctx.clone(), io.clone()).with_isp(isp_cfg.clone()),
             histogram_on: false,
-            hist_raw: crate::rawdec::HistService::new(cc.egui_ctx.clone(), io.clone()),
+            hist_raw: crate::rawdec::HistService::new(cc.egui_ctx.clone(), io.clone()).with_isp(isp_cfg),
             io,
             arrow_hold: None,
             contrast_map,
@@ -745,7 +745,7 @@ impl App {
             egui_ctx: ctx.clone(),
             player: None,
             img: ImageService::new(ctx.clone(), img_cap, contrast_map.clone(), orig_budget, io.clone())
-                .with_isp(isp),
+                .with_isp(isp.clone()),
             img_fallback: std::collections::HashSet::new(),
             img_view: ImgView::default(),
             img_viewport: egui::Rect::NOTHING,
@@ -796,9 +796,9 @@ impl App {
             encode_dialog: None,
             encode_job: None,
             compare: None,
-            rawdec: RawFrameService::new(ctx.clone(), io.clone()),
+            rawdec: RawFrameService::new(ctx.clone(), io.clone()).with_isp(isp.clone()),
             histogram_on: false,
-            hist_raw: crate::rawdec::HistService::new(ctx.clone(), io.clone()),
+            hist_raw: crate::rawdec::HistService::new(ctx.clone(), io.clone()).with_isp(isp),
             io,
             arrow_hold: None,
             contrast_map,

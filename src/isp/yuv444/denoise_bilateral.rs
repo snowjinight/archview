@@ -24,7 +24,7 @@ impl Stage for Bilateral {
         PixelFormat::Yuv444
     }
     fn bypass(&self, cfg: &IspConfig, _tier: Tier) -> bool {
-        !cfg.denoise.enable || cfg.denoise.algo() != DenoiseAlgo::Bilateral
+        cfg.denoise.bypass || cfg.denoise.algo() != DenoiseAlgo::Bilateral
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
         let t = std::time::Instant::now();

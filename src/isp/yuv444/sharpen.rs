@@ -22,8 +22,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharpenConfig {
-    /// 站开关
-    pub enable: bool,
+    /// 站 bypass（true = 不登记进 pipe，直通；与其它站同一语义）
+    pub bypass: bool,
     /// unsharp 强度 amount（0~2，默认 1.0）：out = px + amount×(px − blur(px))
     /// ——差值的放大倍数，正向增强另乘白边抑制比。越大边缘越脆，超 ~0.8
     /// 光晕/振铃明显；噪点随 amount 同步放大——控噪优先调 sigma/降噪
@@ -54,7 +54,7 @@ pub struct SharpenConfig {
 impl Default for SharpenConfig {
     fn default() -> Self {
         Self {
-            enable: true,
+            bypass: false,
             amount: 1.0,
             sigma: 1.5,
             white_edge_curve: DEFAULT_WHITE_EDGE_CURVE.to_vec(),
@@ -70,7 +70,7 @@ impl Default for SharpenConfig {
 
 impl SharpenConfig {
     pub const OFF: Self = Self {
-        enable: false,
+        bypass: true,
         amount: 0.0,
         sigma: 0.0,
         white_edge_curve: Vec::new(),
@@ -100,7 +100,7 @@ impl SharpenConfig {
     pub fn hash_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.enable.hash(&mut h);
+        self.bypass.hash(&mut h);
         self.amount.to_bits().hash(&mut h);
         self.sigma.to_bits().hash(&mut h);
         if let Some(lut) = self.white_edge_lut() {
@@ -140,7 +140,7 @@ impl Stage for Sharpen {
         PixelFormat::Yuv444
     }
     fn bypass(&self, cfg: &IspConfig, _tier: Tier) -> bool {
-        !cfg.sharpen.enable
+        cfg.sharpen.bypass
     }
     fn run(&self, frame: &mut Frame, cfg: &IspConfig) -> Result<(), String> {
         let t = std::time::Instant::now();
@@ -152,8 +152,9 @@ impl Stage for Sharpen {
             other => return Err(format!("sharpen 站输入须 Yuv444，实得 {:?}", other.format())),
         };
         let (w, h) = (yuv.w as usize, yuv.h as usize);
-        // 防振铃可能消费掩码（antiring 开 + resize 将跑）时才产出
-        let need_shoot = sc.dump_shoot || (cfg.antiring.enable && frame.resize.is_some());
+        // 防振铃可能消费掩码（antiring 将登记 + resize 将跑）时才产出
+        let need_shoot =
+            sc.dump_shoot || (!cfg.antiring.bypass && frame.resize.is_some());
         let mut luma = yuv.luma8();
         let mask = sharpen_y(
             &mut luma,
@@ -635,6 +636,6 @@ mod tests {
         let mut a = sc.clone();
         a.amount += 0.1;
         assert_ne!(a.hash_key(), h1);
-        assert!(!SharpenConfig::OFF.enable);
+        assert!(SharpenConfig::OFF.bypass);
     }
 }

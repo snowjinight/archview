@@ -44,6 +44,84 @@ pub enum Cfa {
     Gbrg,
 }
 
+/// 像素位类型（Bayer 域的"相位"）：0 = Gr、1 = R、2 = B、3 = Gb。
+/// R/B 位各一种，G 位按其同行邻居是 R（Gr）还是 B（Gb）分两种——
+/// 决定该 G 位缺失通道的插值对象（论文式 (2)/(3) 的 R̃/B̃ 选择）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PxType {
+    Gr = 0,
+    R = 1,
+    B = 2,
+    Gb = 3,
+}
+
+impl Cfa {
+    /// 排列名（预设 pixfmt `bayer_<name>16le` 的中段）→ Cfa；大小写不敏感
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "rggb" => Some(Self::Rggb),
+            "bggr" => Some(Self::Bggr),
+            "grbg" => Some(Self::Grbg),
+            "gbrg" => Some(Self::Gbrg),
+            _ => None,
+        }
+    }
+
+    /// bayer_mode 编码（用户约定：0=grbg 1=rggb 2=bggr 3=gbrg）→ Cfa
+    pub const fn from_mode(mode: u8) -> Self {
+        match mode {
+            0 => Self::Grbg,
+            1 => Self::Rggb,
+            2 => Self::Bggr,
+            _ => Self::Gbrg,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rggb => "rggb",
+            Self::Bggr => "bggr",
+            Self::Grbg => "grbg",
+            Self::Gbrg => "gbrg",
+        }
+    }
+
+    /// 2×2 块相位表 [左上, 右上, 左下, 右下] → 通道（0=R, 1=G, 2=B）。
+    /// 与旧 rawdec `bayer_layout_of` 的表逐项一致
+    pub const fn channels(self) -> [u8; 4] {
+        match self {
+            Self::Rggb => [0, 1, 1, 2],
+            Self::Bggr => [2, 1, 1, 0],
+            Self::Grbg => [1, 0, 2, 1],
+            Self::Gbrg => [1, 2, 0, 1],
+        }
+    }
+
+    /// 坐标 (x, y) 处的像素位类型：`pos = ((y&1)<<1) | (x&1)`，
+    /// `px_type = bayer_mode ^ pos`（mode 见 [`Self::from_mode`]）——
+    /// 等价于"mode 的 2×2 块相位 + 偶数平移"的直接推导
+    #[inline(always)]
+    pub fn px_type(self, x: usize, y: usize) -> PxType {
+        let ch = self.channels()[(y & 1) * 2 + (x & 1)];
+        match ch {
+            0 => PxType::R,
+            2 => PxType::B,
+            // G 位：同行右邻是 R → Gr，是 B → Gb（任意一侧邻居同色）
+            _ => {
+                let right = self.channels()[(y & 1) * 2 + ((x + 1) & 1)];
+                if right == 0 { PxType::Gr } else { PxType::Gb }
+            }
+        }
+    }
+}
+
+impl PxType {
+    #[inline(always)]
+    pub fn is_rb(self) -> bool {
+        matches!(self, PxType::R | PxType::B)
+    }
+}
+
 /// Bayer 单平面 16bit 容器（raw dump 入口）：`bits` = 有效位深（容器 16 −
 /// bit_shift），`data` 保持**存储原值**（未位移），位深归一在 demosaic 站
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,5 +269,75 @@ impl PixelData {
                 other.format()
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfa_parse与name往返() {
+        for (n, c) in [
+            ("rggb", Cfa::Rggb),
+            ("bggr", Cfa::Bggr),
+            ("grbg", Cfa::Grbg),
+            ("gbrg", Cfa::Gbrg),
+        ] {
+            assert_eq!(Cfa::parse(n), Some(c));
+            assert_eq!(Cfa::parse(&n.to_ascii_uppercase()), Some(c));
+            assert_eq!(c.name(), n);
+        }
+        assert_eq!(Cfa::parse("rgbg"), None);
+        assert_eq!(Cfa::from_mode(0), Cfa::Grbg);
+        assert_eq!(Cfa::from_mode(1), Cfa::Rggb);
+        assert_eq!(Cfa::from_mode(2), Cfa::Bggr);
+        assert_eq!(Cfa::from_mode(3), Cfa::Gbrg);
+    }
+
+    /// 相位表：每排列 G 恰两个、R/B 各一，且 G 在一条对角线、R/B 在另一条
+    #[test]
+    fn cfa_channels_四排列通道分布() {
+        for c in [Cfa::Rggb, Cfa::Bggr, Cfa::Grbg, Cfa::Gbrg] {
+            let t = c.channels();
+            assert_eq!(t.iter().filter(|&&v| v == 1).count(), 2, "{c:?}");
+            assert!(t.contains(&0) && t.contains(&2), "{c:?}");
+            // 主对角线 (0,0)-(1,1) 或副对角线 (0,1)-(1,0) 之一是 G 对
+            let diag_g = (t[0] == 1 && t[3] == 1) || (t[1] == 1 && t[2] == 1);
+            assert!(diag_g, "{c:?} G 应在一条对角线: {t:?}");
+        }
+    }
+
+    /// px_type 与用户约定 `mode ^ pos` 逐位等价：mode ∈ {0..3} 覆盖四排列，
+    /// 任意 4×4 坐标下 px_type 的判别值 = mode ^ (((y&1)<<1)|(x&1))
+    #[test]
+    fn px_type_与bayer_mode_xor等价() {
+        for mode in 0u8..4 {
+            let cfa = Cfa::from_mode(mode);
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let pos = (((y & 1) << 1) | (x & 1)) as u8;
+                    let expect = mode ^ pos;
+                    assert_eq!(
+                        cfa.px_type(x, y) as u8,
+                        expect,
+                        "mode {mode} ({:?}) at ({x},{y})",
+                        cfa.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// px_type 的语义：R/B 位 is_rb，G 位按同行邻居分 Gr/Gb
+    #[test]
+    fn px_type_语义() {
+        // RGGB：(0,0)=R, (1,0)=Gr（右邻 (2,0)=R）, (0,1)=Gb（右邻 (1,1)=B）, (1,1)=B
+        assert_eq!(Cfa::Rggb.px_type(0, 0), PxType::R);
+        assert_eq!(Cfa::Rggb.px_type(1, 0), PxType::Gr);
+        assert_eq!(Cfa::Rggb.px_type(0, 1), PxType::Gb);
+        assert_eq!(Cfa::Rggb.px_type(1, 1), PxType::B);
+        assert!(PxType::R.is_rb() && PxType::B.is_rb());
+        assert!(!PxType::Gr.is_rb() && !PxType::Gb.is_rb());
     }
 }

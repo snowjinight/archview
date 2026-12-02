@@ -413,13 +413,17 @@ image_compare_full_resample_enable = false
 # 原本节 12 个 image_full_* 算法键已整体迁入，不保留别名（旧键残留 WARN）。
 # 固定拓扑：Rgb8 → CSC → 降噪 → 锐化 → CSC → CCM → 放大 → 防振铃；
 # 尺寸编排（预放大倍率/封顶/预算）是运行期档位上下文，不在此配置
+# RAW dump 走软解总开关：false = 全部回 mpv rawvideo 现状（bayer 为无插值
+# 伪色直读）——切换 ISP on/off 对比效果用；图片路径不受此键影响
+raw_pipe = true
 # 软解分辨率上限（像素数，默认 24M）：raw 软解超过走 mpv（阶段 2 路由判据）
 raw_max_pixels = 24000000
 
 [isp.sharpen]
+# 站 bypass（true = 该站不参与管线直通；逐站关闭可单独对比效果，各站同语义）
+bypass = false
 # unsharp 锐化：强度 amount（默认 1.0，>0.8 光晕明显，控噪优先调 σ/降噪）
 # 与半径 σ（默认 1.5，决定强化频带）
-enable = true
 amount = 1.0
 sigma = 1.5
 # 白边抑制折点曲线 [shoot_v, ratio]（空数组 = 关闭，零开销）
@@ -433,19 +437,21 @@ dump_y = false
 dump_enhance = false
 
 [isp.denoise]
-# 保边降噪（独立于锐化开关）：guided（默认） / bilateral，参数独立、强度同量纲可对比
-enable = true
+# 保边降噪（独立于锐化）：guided（默认） / bilateral，参数独立、强度同量纲可对比
+bypass = false
 algo = "guided"
 bilateral_strength = 10.0
 guided_strength = 10.0
 guided_radius = 1
 
 [isp.antiring]
-# 防振铃（仅放大档；依赖锐化链 shoot 掩码定向）
-enable = true
+# 防振铃（仅放大档；依赖锐化链 shoot 掩码定向，锐化 bypass 时强制 bypass）
+bypass = false
 
 [isp.ccm]
-# CCM 色彩校正矩阵（3×3 + 偏移，默认恒等 = 不改色）
+# CCM 色彩校正矩阵（3×3 + 偏移）：显式 bypass 开关（默认 true = 不参与管线，
+# 矩阵内容与登记与否正交），raw 软解做传感器 → sRGB 校正时置 false
+bypass = true
 matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 offset = [0.0, 0.0, 0.0]
 
@@ -485,13 +491,14 @@ prefetch_upstream_max_mb = 512
 | `image.image_orig_cache_mb` | 原图缓存（orig-lru）总预算（MB，钳 64~4096，默认 512）：解码后的原图 CPU 副本，供像素探针（Alt+左键）/ full 高清档升级复用 / `W/S` 亮度毫秒级重建三个消费者共用。单张准入 = 预算/2（超准入巨图不驻留，探针显示"原图未保留"、亮度重走解码）；张数上限 = 当前栏数+2，逐出最旧但跳过当前显示与对比保护集 |
 | `image.image_max_dim` | 基础纹理档尺寸上限（预放大 ×ppp 后超过则原尺寸直进）；full 高清档升级资格判据同此值（详见 [架构设计 13.4 两档策略](doc/架构设计/13_渲染架构迁移.md)） |
 | `image.image_full_threshold` | 高清档触发/换画阈值：屏幕物理像素超过基础纹理该倍数（zoom×ppp > 此值）才解码/换画 full 级纹理。full 为 ×3 屏幕密度纹理，默认 2.0 = badge 200% 起接管、300% 处逐纹素 1:1 直出（200%~300% 为轻微缩采样，静止图无感）；调大（如 3.0）甜点后移且基本关闭 |
-| `isp.sharpen.enable` / `amount` / `sigma` | 高清档**放大前**在原图分辨率执行观感增强（保边降噪 → unsharp 锐化，先把边缘坡度变陡再 Lanczos 放大）。强度（默认 1.0：越大边缘越脆，>0.8 光晕/振铃明显；控噪优先调 σ/降噪而非减强度）与半径 σ（默认 1.5：决定强化频带，越大越"体积感"、光晕越宽；暗部分层时优先切导向降噪或降 σ） |
+| `isp.raw_pipe` | RAW dump 走 ISP 软解管线总开关（默认 true）：false = 全部 RAW（含 bayer）回 mpv rawvideo 现状路径（bayer 为无插值伪色直读）——切换 ISP on/off 对比效果用；true = 命中预设且软解可解码且 ≤ `isp.raw_max_pixels` 的 RAW 走软解（图片路径不受此键影响）。详见 [架构设计 23](doc/架构设计/23_ISP算法层与RAW软解管线.md) |
+| `isp.sharpen.bypass` / `amount` / `sigma` | 高清档**放大前**在原图分辨率执行观感增强（保边降噪 → unsharp 锐化，先把边缘坡度变陡再 Lanczos 放大）。站开关统一用显式 `bypass`（true = 不登记直通，逐站关闭可单独对比效果）。强度（默认 1.0：越大边缘越脆，>0.8 光晕/振铃明显；控噪优先调 σ/降噪而非减强度）与半径 σ（默认 1.5：决定强化频带，越大越"体积感"、光晕越宽；暗部分层时优先切导向降噪或降 σ） |
 | `isp.sharpen.white_edge_curve` | 白边抑制折点曲线 `[shoot_v, ratio]`（默认 `[100,1]→[150,0.9]→[200,0.6]→[240,0.3]→[255,0.05]`，2026-11-18 release 实测定版）：shoot 多尺度方差标出孤立强边（unsharp 白边亮晕来源），分段线性插值成 256 项 LUT 只压正向增强、细纹理全额保留；空数组 = 关闭（连方差计算都跳过）；折点非法回退默认并 WARN。配套 `white_edge_gain`（敏感度增益，默认 1.0）/ `white_edge_dilate`（flank 带外扩半径，默认 1）与 4 个 debug dump 开关（默认全关） |
-| `isp.denoise.enable` / `algo` | 锐化前保边降噪（压平坦区噪点不糊边缘；默认开，独立于锐化）。算法 `"guided"`（导向滤波，默认：锯齿最弱、弱纹理保留最好）/ `"bilateral"`（双边 3×3：眼部更锐）；两算法参数独立、strength 同量纲（亮度差容忍级）可同值对比；非法值 WARN 回退导向 |
+| `isp.denoise.bypass` / `algo` | 锐化前保边降噪（压平坦区噪点不糊边缘；默认登记，独立于锐化）。算法 `"guided"`（导向滤波，默认：锯齿最弱、弱纹理保留最好）/ `"bilateral"`（双边 3×3：眼部更锐）；两算法参数独立、strength 同量纲（亮度差容忍级）可同值对比；非法值 WARN 回退导向 |
 | `isp.denoise.bilateral_strength` | 双边降噪颜色容忍度 σc（默认 10）：5~10 温和保纹理 / 10~20 通用 / 20~50 激进 / >50 ≈ 普通模糊；涂抹感重调小、噪点残留调大 |
 | `isp.denoise.guided_strength` / `guided_radius` | 导向降噪结构容忍度 D（默认 10，内部换算 ε=D² 方差阈值：3~8 温和 / 15~30 重噪 / 30~60 激进）与窗口半径（默认 1 = 3×3，人像实测定版；重噪图可 2~4）；涂抹感重调小、噪点残留调大 |
-| `isp.antiring.enable` | 防振铃（默认开，仅放大档）：Lanczos 放大输出 clamp 回源 cell 值域剪 Gibbs 伪像、域内恒等不伤锐度；边缘定向——复用锐化链 shoot 掩码只处理强边 cell，非边缘区直通零开销；依赖锐化开 + 白边抑制开齐备，缺一直通 |
-| `isp.ccm.matrix` / `offset` | CCM 色彩校正矩阵（3×3 + 偏移，12 参数可配）：`out_rgb = matrix × in_rgb + offset`；默认恒等直通（站不登记），raw 软解做传感器 → sRGB 校正用 |
+| `isp.antiring.bypass` | 防振铃（默认登记，仅放大档）：Lanczos 放大输出 clamp 回源 cell 值域剪 Gibbs 伪像、域内恒等不伤锐度；边缘定向——复用锐化链 shoot 掩码只处理强边 cell，非边缘区直通零开销；锐化 bypass 或白边曲线关时本站随之强制 bypass |
+| `isp.ccm.bypass` / `matrix` / `offset` | CCM 色彩校正矩阵（3×3 + 偏移，12 参数可配）：`out_rgb = matrix × in_rgb + offset`。显式 `bypass` 开关（默认 true = 不参与管线，矩阵内容与登记与否正交），raw 软解做传感器 → sRGB 校正时置 false |
 | `isp.raw_max_pixels` | raw 软解分辨率上限（像素数，默认 24M）：超过走 mpv（阶段 2 路由判据）。注意尺寸编排（预放大倍率/封顶/像素预算）不在此配置——属运行期档位上下文（详见 [架构设计 23](doc/架构设计/23_ISP算法层与RAW软解管线.md)） |
 | `extract.prefetch_downstream_mb` | 下游预取上限（MB），0 = 关闭：solid 包（7z / solid RAR）解压时顺带预取下标更大的后续文件，一次顺序解压流解出一批，翻页直接命中 |
 | `extract.prefetch_upstream_max_mb` | 上游顺带落盘最大上限（MB），0 = 关闭：定位目标时必然被顺序解掉丢弃的前置条目顺带写盘，随机跳看后回看直接命中缓存；**伴随量非配额**——实取以免费区（folder 前缀）大小为准，通常小于该值（下游 `prefetch_downstream_mb` 则尽量取满）；旧键名不再兼容，旧配置请手动改键名 |

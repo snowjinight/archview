@@ -26,13 +26,16 @@
 //! - **每站独立 bypass**：`bypass(cfg)` build 期判定登记与否；`skip(frame)`
 //!   run 期判定前级数据是否就位（数据依赖，非开关联动）。
 //!
-//! 本期（阶段 0）：Rgb8 入口全路径。Bayer16 / Yuv420 / Yuv400 入口阶段 1。
+//! 本期（阶段 1）：Rgb8 / Bayer16 / Yuv420 / Yuv400 四入口全路径
+//! （§23.11 阶段 1）。
 
+pub mod bayer;
 pub mod csc;
 pub mod plane;
 pub mod rgb;
 pub mod yuv444;
 
+pub use bayer::Demosaic;
 pub use plane::{PixelData, PixelFormat, Plane};
 pub use rgb::antiring::{Antiring, AntiringConfig};
 pub use rgb::ccm::{Ccm, CcmConfig};
@@ -44,6 +47,52 @@ pub use yuv444::sharpen::{set_dump_dir, Sharpen, SharpenConfig};
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// 去马赛克算法（预设级 `[raw.demux.isp] demosaic`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DemosaicAlgo {
+    /// 双线性：占位 / 对照（每相位 1/d² 加权邻点）
+    Bilinear,
+    /// 梯度导向（ICIP 2010）：HA 色差 + 四方向梯度加权，默认
+    #[default]
+    Gradient,
+}
+
+impl DemosaicAlgo {
+    /// 字符串解析：trim + 大小写不敏感；非法值回退 gradient 并返回 false
+    pub fn parse(s: &str) -> (Self, bool) {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bilinear" => (Self::Bilinear, true),
+            "gradient" => (Self::Gradient, true),
+            _ => (Self::Gradient, false),
+        }
+    }
+}
+
+/// 预设级 Bayer 域参数（`[raw.demux.isp]`，§23.6.1）：传感器物理参数，
+/// 每条 raw 预设独立。本阶段只有 demosaic 算法选择；black_level /
+/// white_level / wb 阶段 3 加字段。随 [`Frame::raw_isp`] 注入
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RawIspParams {
+    pub demosaic: DemosaicAlgo,
+}
+
+impl Default for RawIspParams {
+    fn default() -> Self {
+        Self { demosaic: DemosaicAlgo::Gradient }
+    }
+}
+
+impl RawIspParams {
+    /// 影响像素的字段哈希（§23.9）
+    pub fn hash_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.demosaic.hash(&mut h);
+        h.finish()
+    }
+}
 
 /// 降噪算法（config `denoise_algo`："bilateral" / "guided"）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -68,12 +117,12 @@ impl DenoiseAlgo {
     }
 }
 
-/// 降噪站 config（`[isp.denoise]`）：两算法参数独立，按 `algo` 二选一
+/// 降噪站 config（`[isp.denoise]`）：显式 `bypass` + 两算法参数独立，按 `algo` 二选一
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DenoiseConfig {
-    /// 站开关（独立于锐化）
-    pub enable: bool,
+    /// 站 bypass（true = 不登记进 pipe，直通；与其它站同一语义）
+    pub bypass: bool,
     /// 算法选择："guided"（默认）/"bilateral"；非法回退导向 + WARN
     #[serde(rename = "algo")]
     pub algo_str: String,
@@ -89,7 +138,7 @@ pub struct DenoiseConfig {
 impl Default for DenoiseConfig {
     fn default() -> Self {
         Self {
-            enable: true,
+            bypass: false,
             algo_str: "guided".into(),
             bilateral_strength: 10.0,
             guided_strength: 10.0,
@@ -109,6 +158,12 @@ impl DenoiseConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IspConfig {
+    /// RAW dump 是否走 ISP 软解管线（`[isp]` 顶层总开关，决议 #27）：
+    /// false = 全部 RAW（含 bayer）回 mpv rawvideo 现状路径（bayer 即伪色
+    /// 直读）——用户切换 ISP on/off 对比效果的总闸；true = 命中预设 &&
+    /// soft_decodable && ≤ raw_max_pixels 的 RAW 走软解（Tier::Raw）。
+    /// imgview 图片路径不受此键影响
+    pub raw_pipe: bool,
     pub sharpen: SharpenConfig,
     pub denoise: DenoiseConfig,
     pub antiring: AntiringConfig,
@@ -120,6 +175,7 @@ pub struct IspConfig {
 impl Default for IspConfig {
     fn default() -> Self {
         Self {
+            raw_pipe: true,
             sharpen: SharpenConfig::default(),
             denoise: DenoiseConfig::default(),
             antiring: AntiringConfig::default(),
@@ -130,35 +186,37 @@ impl Default for IspConfig {
 }
 
 impl IspConfig {
-    /// 全关档（零增强 / 测试用）：增强站全 bypass；resize 站按档位登记
-    /// （尺寸编排不受开关控制，[`Tier::Raw`] 除外）
+    /// 全关档（零增强 / 测试用）：各增强站显式 bypass；转域站（csc）无
+    /// config、按入口自动启用；resize 按档位登记（尺寸编排不受开关控制，
+    /// [`Tier::Raw`] 除外）
     pub const OFF: Self = Self {
+        raw_pipe: false,
         sharpen: SharpenConfig::OFF,
         denoise: DenoiseConfig {
-            enable: false,
+            bypass: true,
             algo_str: String::new(),
             bilateral_strength: 0.0,
             guided_strength: 0.0,
             guided_radius: 0,
         },
-        antiring: AntiringConfig { enable: false },
+        antiring: AntiringConfig { bypass: true },
         ccm: CcmConfig::IDENTITY,
         raw_max_pixels: u64::MAX,
     };
 
-    /// 降噪/锐化的日志标记（空 = 全关）
+    /// 降噪/锐化的日志标记（空 = 全 bypass）
     pub fn tag(&self) -> String {
         let mut s = String::new();
-        if self.denoise.enable {
+        if !self.denoise.bypass {
             s.push_str(match self.denoise.algo() {
                 DenoiseAlgo::Bilateral => " 降噪[双边]",
                 DenoiseAlgo::Guided => " 降噪[导向]",
             });
         }
-        if self.sharpen.enable {
+        if !self.sharpen.bypass {
             s.push_str(" 锐化");
         }
-        if self.antiring.enable {
+        if !self.antiring.bypass {
             s.push_str(" 防振铃");
         }
         s
@@ -170,12 +228,12 @@ impl IspConfig {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.sharpen.hash_key().hash(&mut h);
-        self.denoise.enable.hash(&mut h);
+        self.denoise.bypass.hash(&mut h);
         self.denoise.algo_str.hash(&mut h);
         self.denoise.bilateral_strength.to_bits().hash(&mut h);
         self.denoise.guided_strength.to_bits().hash(&mut h);
         self.denoise.guided_radius.hash(&mut h);
-        self.antiring.enable.hash(&mut h);
+        self.antiring.bypass.hash(&mut h);
         self.ccm.hash_key().hash(&mut h);
         h.finish()
     }
@@ -187,7 +245,7 @@ impl IspConfig {
         if let Some(w) = self.sharpen.validate() {
             v.push(w);
         }
-        if self.denoise.enable && !DenoiseAlgo::parse(&self.denoise.algo_str).1 {
+        if !self.denoise.bypass && !DenoiseAlgo::parse(&self.denoise.algo_str).1 {
             v.push(format!(
                 "[isp.denoise] algo = {:?} 无效（仅 bilateral/guided），回退导向",
                 self.denoise.algo_str
@@ -230,6 +288,9 @@ pub struct Frame {
     pub resize: Option<ResizeSpec>,
     /// per-file 对比度 LUT（W/S 快捷键；None = 不调 → contrast 站 skip）
     pub contrast_lut: Option<[u8; 256]>,
+    /// 预设级 Bayer 域参数（bayer::demosaic 站读；None = 默认值）。
+    ///   imgview 图片路径不填（无 Bayer 入口）
+    pub raw_isp: Option<RawIspParams>,
 }
 
 impl Frame {
@@ -240,6 +301,7 @@ impl Frame {
             pre_resize: None,
             resize: None,
             contrast_lut: None,
+            raw_isp: None,
         }
     }
 
@@ -340,9 +402,22 @@ impl Pipe {
 }
 
 /// 固定拓扑（§23.3.3，不开放配置）。`build_pipe(entry, exit, cfg, tier)` 取
-/// entry→exit 路径上的站并过滤 build 期 bypass 站。阶段 0 仅支持 Rgb8 入口
-/// （Rgb8→Rgb8 / Rgb8→Yuv444 至 sharpen 止）；Bayer16 / Yuv420 / Yuv400
-/// 入口阶段 1 接入，当前返回 Err
+/// entry→exit 路径上的站并过滤 build 期 bypass 站。四入口：
+///
+/// ```text
+/// Bayer16 ─→ [demosaic] ──────────────────────────→ Rgb8 ─┐
+/// Rgb8 ──────────────────────────────────────────────────→ ─┤
+///                                                          │ (yuv 算法要跑才转)
+/// Yuv420 ─→ [up420→444] ────────────────────────→ Yuv444 ←─┤
+/// Yuv400 ─→ [up400→444] ────────────────────────→ Yuv444   │
+///                                                          ▼
+///                   Yuv444 ─→ [denoise] ─→ [sharpen] ─→ [csc: yuv444→rgb8]
+///                                                          │
+///                   Rgb8 ─→ [ccm] ─→ [resize] ─→ [antiring] ─→ Rgb8（出口）
+/// ```
+///
+/// 结构站（demosaic / up420 / up400）恒登记——"能显示的前提"，无 config；
+/// 增强站按 `[isp.*]` bypass 独立过滤
 pub fn build_pipe(
     entry: PixelFormat,
     exit: PixelFormat,
@@ -356,13 +431,25 @@ pub fn build_pipe(
         stages.push(s);
     }
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
+    // ---- 入口转域：四种 dump 格式各自的结构站 ----
+    let mut cur = entry;
     match entry {
         PixelFormat::Rgb8 | PixelFormat::Yuv444 => {}
-        PixelFormat::Bayer16 | PixelFormat::Yuv420 | PixelFormat::Yuv400 => {
-            return Err(format!("isp 阶段 0 未接入 {:?} 入口（阶段 1 实施）", entry))
+        PixelFormat::Bayer16 => {
+            push(&mut stages, Box::new(Demosaic));
+            cur = PixelFormat::Rgb8;
+        }
+        PixelFormat::Yuv420 => {
+            push(&mut stages, Box::new(csc::up420_to_444::Up420To444));
+            cur = PixelFormat::Yuv444;
+        }
+        PixelFormat::Yuv400 => {
+            push(&mut stages, Box::new(csc::up400_to_444::Up400To444));
+            cur = PixelFormat::Yuv444;
         }
     }
-    // ---- Y 域：denoise → sharpen（任一要跑才做正 CSC，rgb 域站不经 Yuv444）----
+    // ---- Y 域：denoise → sharpen（任一要跑才从 Rgb8 做正 CSC；
+    // Yuv420/Yuv400 入口已在 Yuv444 域，直接进）----
     let denoise: Box<dyn Stage> = match cfg.denoise.algo() {
         DenoiseAlgo::Guided => Box::new(Guided),
         DenoiseAlgo::Bilateral => Box::new(Bilateral),
@@ -370,12 +457,11 @@ pub fn build_pipe(
     let sharpen: Box<dyn Stage> = Box::new(Sharpen);
     let has_yuv_algo = !denoise.bypass(cfg, tier) || !sharpen.bypass(cfg, tier);
     let yuv_needed = has_yuv_algo || exit == PixelFormat::Yuv444;
-    let mut in_yuv = entry == PixelFormat::Yuv444;
-    if entry == PixelFormat::Rgb8 && yuv_needed {
+    if cur == PixelFormat::Rgb8 && yuv_needed {
         push(&mut stages, Box::new(csc::rgb8_to_yuv444::Rgb8ToYuv444));
-        in_yuv = true;
+        cur = PixelFormat::Yuv444;
     }
-    if in_yuv {
+    if cur == PixelFormat::Yuv444 {
         if !denoise.bypass(cfg, tier) {
             push(&mut stages, denoise);
         }
@@ -386,7 +472,7 @@ pub fn build_pipe(
     if exit == PixelFormat::Yuv444 {
         return Ok(Pipe { entry, exit, tier, stages: stages.into() });
     }
-    if in_yuv {
+    if cur == PixelFormat::Yuv444 {
         push(&mut stages, Box::new(csc::yuv444_to_rgb8::Yuv444ToRgb8));
     }
     // ---- rgb 域：ccm → resize → antiring → contrast ----
@@ -463,7 +549,7 @@ mod tests {
         );
         // 只开锐化关降噪：跳过 denoise
         let mut c = on();
-        c.denoise.enable = false;
+        c.denoise.bypass = true;
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Full).unwrap().names(),
             ["csc::rgb8→yuv444", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
@@ -477,8 +563,9 @@ mod tests {
                 .names()
                 .contains(&"rgb::antiring")
         );
-        // ccm 非单位矩阵：登记在 resize 前
+        // ccm 显式 bypass=false：登记在 resize 前（矩阵内容与登记正交）
         let mut c = on();
+        c.ccm.bypass = false;
         c.ccm.matrix[0] = [1.1, 0.0, 0.0];
         assert_eq!(
             build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Raw).unwrap().names(),
@@ -489,10 +576,48 @@ mod tests {
             build_pipe(PixelFormat::Rgb8, PixelFormat::Yuv444, &on(), Tier::Raw).unwrap().names(),
             ["csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen"]
         );
-        // 阶段 1 入口：Err 占位
-        for e in [PixelFormat::Bayer16, PixelFormat::Yuv420, PixelFormat::Yuv400] {
-            assert!(build_pipe(e, PixelFormat::Rgb8, &on(), Tier::Raw).is_err());
-        }
+        // ---- 阶段 1：Bayer16 / Yuv420 / Yuv400 入口（Raw 档）----
+        // Bayer16：demosaic → Rgb8 汇合点 → 正 CSC → denoise/sharpen → 逆 CSC
+        assert_eq!(
+            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
+            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+        );
+        // Yuv420 / Yuv400：上采样后已在 Yuv444 域，直接进 denoise（省一次正 CSC）
+        assert_eq!(
+            build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
+            ["csc::up420→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+        );
+        assert_eq!(
+            build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &on(), Tier::Raw).unwrap().names(),
+            ["csc::up400→444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8"]
+        );
+        // 全关：结构站恒登记（能显示的前提），增强站全无
+        assert_eq!(
+            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
+            ["bayer::demosaic"]
+        );
+        assert_eq!(
+            build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
+            ["csc::up420→444", "csc::yuv444→rgb8"]
+        );
+        assert_eq!(
+            build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap().names(),
+            ["csc::up400→444", "csc::yuv444→rgb8"]
+        );
+        // Yuv444 出口：Bayer 经 demosaic + 正 CSC 至 sharpen 止；Yuv420 经 up 止
+        assert_eq!(
+            build_pipe(PixelFormat::Bayer16, PixelFormat::Yuv444, &on(), Tier::Raw).unwrap().names(),
+            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen"]
+        );
+        assert_eq!(
+            build_pipe(PixelFormat::Yuv420, PixelFormat::Yuv444, &IspConfig::OFF, Tier::Raw).unwrap().names(),
+            ["csc::up420→444"]
+        );
+        // Full 档：Bayer 入口完整链含 resize + antiring
+        assert_eq!(
+            build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Full).unwrap().names(),
+            ["bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring"]
+        );
     }
 
     fn step_rgb(w: u32, h: u32, split: u32, lo: u8, hi: u8) -> plane::Rgb8 {
@@ -522,7 +647,7 @@ mod tests {
     fn run_全路径接线生效() {
         let src = step_rgb(64, 32, 32, 64, 192);
         let mut c = IspConfig::OFF;
-        c.sharpen = SharpenConfig { enable: true, amount: 0.6, sigma: 1.0, ..SharpenConfig::default() };
+        c.sharpen = SharpenConfig { bypass: false, amount: 0.6, sigma: 1.0, ..SharpenConfig::default() };
         let pipe = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Raw).unwrap();
         let mut f = Frame::new(PixelData::Rgb8(src.clone()));
         pipe.run(&mut f, &c).unwrap();
@@ -548,7 +673,7 @@ mod tests {
         }
         let src = plane::Rgb8::new(w, h, data);
         let mut c = IspConfig::OFF;
-        c.denoise = DenoiseConfig { enable: true, guided_strength: 50.0, guided_radius: 2, ..DenoiseConfig::default() };
+        c.denoise = DenoiseConfig { bypass: false, guided_strength: 50.0, guided_radius: 2, ..DenoiseConfig::default() };
         let pipe = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c, Tier::Raw).unwrap();
         assert!(!pipe.is_empty());
         let mut f = Frame::new(PixelData::Rgb8(src.clone()));
@@ -578,9 +703,9 @@ mod tests {
         let out = f.take_px().into_rgb8().unwrap();
         assert_eq!((out.w, out.h), (64, 64), "×4 放大");
         assert!(f.shoot_mask.is_none() && f.pre_resize.is_none(), "边车应被消费");
-        // 关 antiring 输出不同（振铃未钳）
+        // bypass antiring 输出不同（振铃未钳）
         let mut c2 = cfg.clone();
-        c2.antiring.enable = false;
+        c2.antiring.bypass = true;
         let pipe2 = build_pipe(PixelFormat::Rgb8, PixelFormat::Rgb8, &c2, Tier::Full).unwrap();
         let mut data_b = vec![0u8; (w * h * 3) as usize];
         for y in 0..h {
@@ -620,12 +745,13 @@ mod tests {
             |p: &mut IspConfig| p.sharpen.white_edge_curve.clear(),
             |p: &mut IspConfig| p.sharpen.white_edge_gain += 1.0,
             |p: &mut IspConfig| p.sharpen.white_edge_dilate = 2,
-            |p: &mut IspConfig| p.denoise.enable = false,
+            |p: &mut IspConfig| p.denoise.bypass = true,
             |p: &mut IspConfig| p.denoise.algo_str = "bilateral".into(),
             |p: &mut IspConfig| p.denoise.guided_strength += 1.0,
             |p: &mut IspConfig| p.denoise.guided_radius = 3,
             |p: &mut IspConfig| p.denoise.bilateral_strength += 1.0,
-            |p: &mut IspConfig| p.antiring.enable = false,
+            |p: &mut IspConfig| p.antiring.bypass = true,
+            |p: &mut IspConfig| p.ccm.bypass = false,
             |p: &mut IspConfig| p.ccm.matrix[1][1] = 1.05,
             |p: &mut IspConfig| p.ccm.offset[0] = 2.0,
         ] {
@@ -655,5 +781,56 @@ mod tests {
         c.sharpen.white_edge_curve = vec![(100.0, 0.5), (100.0, 0.4)];
         let v = c.validate();
         assert_eq!(v.len(), 2, "{v:?}");
+    }
+
+    /// RawIspParams 哈希敏感 + DemosaicAlgo 解析回退
+    #[test]
+    fn raw_isp_哈希与解析() {
+        assert_eq!(DemosaicAlgo::parse("gradient"), (DemosaicAlgo::Gradient, true));
+        assert_eq!(DemosaicAlgo::parse(" BILINEAR "), (DemosaicAlgo::Bilinear, true));
+        assert_eq!(DemosaicAlgo::parse("malvar"), (DemosaicAlgo::Gradient, false));
+        let a = RawIspParams::default();
+        let mut b = a.clone();
+        b.demosaic = DemosaicAlgo::Bilinear;
+        assert_ne!(a.hash_key(), b.hash_key());
+        assert_eq!(a.hash_key(), RawIspParams::default().hash_key());
+    }
+
+    /// 阶段 1 端到端：Bayer16 / Yuv420 / Yuv400 入口经 pipe 出 Rgb8，
+    /// 全关配置下结构站直通语义正确（平坦场 → 恒灰、尺寸不变）
+    #[test]
+    fn run_四入口端到端() {
+        use crate::isp::plane::{Bayer16, Cfa, Plane, Yuv400, Yuv420};
+        // Bayer16 12bit 平坦场 2000 → 125 灰
+        let b = Bayer16 { w: 16, h: 16, layout: Cfa::Rggb, bits: 12, data: Plane::new(16, 16, vec![2000; 256]) };
+        let pipe = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
+        let mut f = Frame::new(PixelData::Bayer16(b));
+        pipe.run(&mut f, &IspConfig::OFF).unwrap();
+        let out = f.take_px().into_rgb8().unwrap();
+        assert_eq!((out.w, out.h), (16, 16));
+        assert!(out.data.chunks_exact(3).all(|c| c == [125, 125, 125]));
+        // Yuv420 中性灰 (128,128,128) → 128 灰（经 up420 + 逆 CSC）
+        let y = Yuv420 {
+            w: 8,
+            h: 8,
+            y: Plane::new(8, 8, vec![128; 64]),
+            u: Plane::new(4, 4, vec![128; 16]),
+            v: Plane::new(4, 4, vec![128; 16]),
+        };
+        let pipe = build_pipe(PixelFormat::Yuv420, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
+        let mut f = Frame::new(PixelData::Yuv420(y));
+        pipe.run(&mut f, &IspConfig::OFF).unwrap();
+        let out = f.take_px().into_rgb8().unwrap();
+        assert!(out.data.chunks_exact(3).all(|c| c == [128, 128, 128]));
+        // Yuv400 灰度梯度 → R=G=B=原值
+        let g = Yuv400 { w: 16, h: 1, y: Plane::new(16, 1, (0..16).map(|i| i * 17).collect()) };
+        let pipe = build_pipe(PixelFormat::Yuv400, PixelFormat::Rgb8, &IspConfig::OFF, Tier::Raw).unwrap();
+        let mut f = Frame::new(PixelData::Yuv400(g));
+        pipe.run(&mut f, &IspConfig::OFF).unwrap();
+        let out = f.take_px().into_rgb8().unwrap();
+        for i in 0..16 {
+            let v = (i * 17) as u8;
+            assert_eq!(out.px(i), [v, v, v]);
+        }
     }
 }

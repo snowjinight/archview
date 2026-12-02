@@ -546,8 +546,11 @@ impl App {
         // 图片 LRU 容量：收缩在下次推入时生效
         self.img.set_cap(new_cfg.image.image_cache_count.max(1));
         self.img.set_orig_budget(new_cfg.image.image_orig_cache_mb);
-        // ISP 参数（resize 开关）：下次解码生效；增强算法变更由重放当前项重解
+        // ISP 参数（resize 开关）：下次解码生效；增强算法变更由重放当前项重解。
+        // raw 软解 / 直方图两个服务同份参数（决议 #14：同一帧两处观感一致）
         self.img.set_isp(new_cfg.isp.clone());
+        self.rawdec.set_isp(new_cfg.isp.clone());
+        self.hist_raw.set_isp(new_cfg.isp.clone());
         // IO 调度预算：整体替换（已在途请求不受影响，超发只在新发牌时收回）
         self.io.reload(&new_cfg.io);
         // 日志级别热换（tracing reload::Layer）；非法值回退 warn 并提示

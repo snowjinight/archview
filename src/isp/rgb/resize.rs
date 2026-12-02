@@ -82,8 +82,8 @@ impl Stage for Resize {
             PixelData::Rgb8(p) => p,
             other => return Err(format!("resize 站输入须 Rgb8，实得 {:?}", other.format())),
         };
-        // 防振铃可能消费（full 档 + antiring 开 + 掩码将产出）时保留放大前源
-        if cfg.antiring.enable && frame.shoot_mask.is_some() {
+        // 防振铃可能消费（full 档 + antiring 将登记 + 掩码将产出）时保留放大前源
+        if !cfg.antiring.bypass && !cfg.sharpen.bypass && frame.shoot_mask.is_some() {
             frame.pre_resize = Some(src.clone());
         }
         frame.px = PixelData::Rgb8(resize_rgb8(&src, r.factor, r.cap, r.max_pixels));
