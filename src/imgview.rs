@@ -1003,46 +1003,6 @@ impl ImageService {
         }
     }
 
-    /// checkpoint 末端重放 worker（决议 #35 再上车）：同帧同上游哈希仅
-    /// contrast 变更时免读源+pipe，checkpoint → LUT → 直方图 O(像素) 单遍。
-    /// 回执复用 RawReady 同一落表口（checkpoint Arc 原样回传，跨 contrast 共享）
-    fn spawn_replay_worker(
-        &mut self,
-        key: ImgKey,
-        frame: usize,
-        gen: u64,
-        cp: Arc<crate::rawdec::RawCheckpoint>,
-        contrast: i32,
-    ) {
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        let r = std::thread::Builder::new()
-            .name("rawcvt".into())
-            .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::rawdec::replay_contrast(&cp, contrast)
-                }))
-                .map_err(|_| "raw 重放线程 panic".to_string())
-                .and_then(|r| r);
-                let _ = tx.send(match res {
-                    Ok((img, hist)) => {
-                        ImgMsg::RawReady { key, frame, gen, img, hist, checkpoint: cp }
-                    }
-                    Err(error) => ImgMsg::RawFailed { key, frame, gen, error },
-                });
-                ctx.request_repaint();
-            });
-        if r.is_err() {
-            tracing::error!("raw 重放线程创建失败: {key:?} f{frame}");
-            let _ = self.tx.send(ImgMsg::RawFailed {
-                key,
-                frame,
-                gen,
-                error: "raw 重放线程创建失败".into(),
-            });
-        }
-    }
-
     /// raw 帧 tex-lru 入队 + 全局容量逐出（所有序列合计 ≤ cap）：逐出跳过
     /// 当前显示帧（shown, cursor）
     fn raw_lru_push(&mut self, key: ImgKey, frame: usize) {

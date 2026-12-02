@@ -1008,13 +1008,6 @@ impl RawFrameService {
         self.errs.get(&key)
     }
 
-    /// 帧产物直方图（帧链路存下来的图上算好的 hist）：单图 mpv Ctrl+H 旁路
-    /// 直接读存下来的图，不另设独立直方图服务（决议 #35 收敛，HistService
-    /// 已并入帧链路——同一份软解产物纹理/直方图/checkpoint 三合一）
-    pub(crate) fn frame_hist(&self, key: ImgKey) -> Option<&Histogram> {
-        self.frames.get(&key).map(|t| &t.hist)
-    }
-
     /// 请求在途判定（预留：等待文案区分用）
     #[allow(dead_code)]
     pub(crate) fn is_pending(&self, key: ImgKey) -> bool {
@@ -1069,11 +1062,11 @@ struct HistDone {
 }
 
 struct HistPend {
+    /// 提交时刻：看门狗计时起点（hist 链路无 Buffer 中间消息，读段+解码
+    /// 合并计时——worker 在读线程内 spawn，无独立 decode 段）
     at: Instant,
-    /// 读段投回时刻（None = 读段在途）：看门狗分段计时（iosched 统一节奏）
-    decode_at: Option<Instant>,
+    /// 提交代次（= 提交序号）：poll 落终态前校验占位归属
     gen: u64,
-    token: u64,
 }
 
 /// 直方图结果条目（contrast 记录在案：W/S 调对比度后同 key 重算）
@@ -1178,11 +1171,11 @@ impl HistService {
         };
         let seq = self.sub_seq;
         self.sub_seq += 1;
-        let token = seq;
+        let token = seq; // 仅 IoJob 取消令牌（占位不存——hist 无 cancel 需求）
         let class = IoClass::Decode;
         self.pending.insert(
             key,
-            HistPend { at: Instant::now(), decode_at: None, gen: seq, token },
+            HistPend { at: Instant::now(), gen: seq },
         );
         // 读段走 iosched 统一发牌（与帧链路同预算池）；读线程里 spawn
         // rawhist worker 跑 hist_frame（panic 捕获防 UI 死局）
@@ -1266,14 +1259,13 @@ impl HistService {
             );
             self.ctx.request_repaint();
         }
-        // 解码段看门狗：decode_at 超时落 Err 终态（i32::MAX 防重试死循环）
+        // 看门狗：hist 链路读段+解码合并计时（worker 在读线程内 spawn，
+        // 无独立 decode 段），超时落 Err 终态可重试
         let mut timed_out = Vec::new();
         let now = Instant::now();
         for (k, p) in &self.pending {
-            if let Some(t) = p.decode_at {
-                if now.duration_since(t) > crate::imgview::PENDING_TIMEOUT {
-                    timed_out.push(*k);
-                }
+            if now.duration_since(p.at) > crate::imgview::PENDING_TIMEOUT {
+                timed_out.push(*k);
             }
         }
         for k in timed_out {
@@ -1420,8 +1412,10 @@ pub(crate) fn replay_contrast(
     Ok((img, hist))
 }
 
-/// 读源字节 → 上游全量段 → 末端重放的便捷组合（非 checkpoint 消费者用；
-/// checkpoint 链路直接拆用 [`decode_checkpoint`] / [`replay_contrast`]）
+/// 读源字节 → 上游全量段 → 末端重放的便捷组合（纯测试路径用；生产
+/// checkpoint 链路直接拆用 [`decode_checkpoint`] / [`replay_contrast`]，
+/// mpv 直方图走 [`hist_frame`] Tier::Hist 专用 pipe）
+#[cfg(test)]
 pub(crate) fn convert_frame(
     info: &RawFrameInfo,
     data: &[u8],
