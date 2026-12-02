@@ -1560,11 +1560,6 @@ impl App {
             // `if overlay_job`（曾误挂在 `if let Some(j) = &self.extract` 上
             // 成为死分支——overlay_job 为 true 蕴含 extract 是 Some，else 永不
             // 执行，媒体区在启动/打开期/无画面态全程白屏无文案，实测截图实锤）
-            // playing 已有目标（视频装载中 / 图片·raw 软解中）不再画垫底占位：
-            // 该文字是给"无画面可挡"态准备的，靠后续 mpv PaintCallback / 图片
-            // mesh 覆盖；raw 软解翻页时两样都没有（mpv 已 stop、游标帧还在
-            // isp pipe 解），若继续画会与 image_view 的"正在解码图片…"标签
-            // 同中心叠加（此标签非覆盖性画面，挡不住垫底文字）
             let text = if let Some(j) = &self.open_job {
                 let name = j
                     .path
@@ -1573,29 +1568,24 @@ impl App {
                     .unwrap_or_default();
                 match &self.open_progress {
                     Some((Some(f), stage)) => {
-                        Some(format!(
+                        format!(
                             "{stage} {:.0}% — {name}",
                             (f.clamp(0.0, 1.0) * 100.0).round()
-                        ))
+                        )
                     }
-                    Some((None, stage)) => Some(format!("{stage} — {name}…")),
-                    None => Some(format!("正在打开 {name}…")),
+                    Some((None, stage)) => format!("{stage} — {name}…"),
+                    None => format!("正在打开 {name}…"),
                 }
-            } else if self.playing.is_some() {
-                // 视频/图片/raw 软解已有目标：占位交给解码标签或画面，不画垫底文字
-                None
             } else if self.archive.is_some() {
-                Some("点击左侧列表中的视频/图片开始播放".to_string())
+                "点击左侧列表中的视频/图片开始播放".to_string()
             } else {
                 // 宽度受 put 矩形（400px）约束，文案需保持单行可容纳
-                Some("先打开媒体源（ZIP / 7Z / RAR / ISO / 目录 / 视频 / 图片）".to_string())
+                "先打开媒体源（ZIP / 7Z / RAR / ISO / 目录 / 视频 / 图片）".to_string()
             };
-            if let Some(text) = text {
-                ui.put(
-                    egui::Rect::from_center_size(video.center(), egui::vec2(400.0, 30.0)),
-                    egui::Label::new(egui::RichText::new(text).weak()).selectable(false),
-                );
-            }
+            ui.put(
+                egui::Rect::from_center_size(video.center(), egui::vec2(400.0, 30.0)),
+                egui::Label::new(egui::RichText::new(text).weak()).selectable(false),
+            );
         }
         // mpv render API 纹理渲染（doc/架构设计/13_渲染架构迁移.md，照搬开源参考实现的
         // PaintCallback 模式）：离屏 FBO ← mpv 绘制 → blit 到 egui 画布。
@@ -1914,14 +1904,18 @@ impl App {
         // 白解码一遍且 warn 刷屏），故翻页后重取当前 key
         let key = self.tex_image_key().unwrap_or(key);
         let Some((tex, rest)) = self.img.frame(key) else {
-            // 解码未就绪（非 solid 大图解压+解码可达数秒）：优先原样重画上一张
-            // （HoldImg 快照）避免闪烁；无快照（首图）或等待超 2s（疑似无限
-            // 解压/卡死，用户需明确感知）退回占位提示并显示已等待时长
+            // 解码未就绪（raw 软解 / 非 solid 大图解压+解码可达数秒）：优先原样
+            // 重画上一张（HoldImg 快照）——下一帧就绪前画面保持上一帧不闪不叠字
+            // （保留时长 config: ui.decode_hold_secs，覆盖 raw 软解逐帧的慢路径）；
+            // 无快照（首图）或等待超时（疑似无限解压/卡死，用户需明确感知）
+            // 才退回"正在解码"覆盖层
             if visible {
                 let hold = self
                     .hold_img
                     .as_ref()
-                    .filter(|h| h.since.elapsed() < std::time::Duration::from_secs(2));
+                    .filter(|h| {
+                        h.since.elapsed() < std::time::Duration::from_secs(self.cfg.ui.decode_hold_secs)
+                    });
                 match hold {
                     Some(h) => {
                         let mut mesh = egui::Mesh::with_texture(h.tex.id());
@@ -1941,16 +1935,22 @@ impl App {
                             .as_ref()
                             .map(|h| h.since.elapsed())
                             .unwrap_or_default();
+                        // 覆盖层（非裸标签）：垫底占位文字每帧无条件画在本分支
+                        // 之下（video_area else 分支，靠画面覆盖才不可见），此处
+                        // 若只画一行小标签会与之同中心叠字（raw 快翻实测）——
+                        // 用不透明底整块盖住垫底矩形再放文字。raw 序列文案区分
+                        let text = if self.img.raw_cursor(key).is_some() {
+                            format!("正在软解… 已等待 {:.1}s", wait.as_secs_f64())
+                        } else {
+                            format!("正在解码图片… 已等待 {:.1}s", wait.as_secs_f64())
+                        };
+                        let rect =
+                            egui::Rect::from_center_size(video.center(), egui::vec2(420.0, 40.0));
+                        ui.painter()
+                            .rect_filled(rect.expand(8.0), 8.0, ui.visuals().extreme_bg_color);
                         ui.put(
-                            egui::Rect::from_center_size(video.center(), egui::vec2(300.0, 30.0)),
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "正在解码图片… 已等待 {:.1}s",
-                                    wait.as_secs_f64()
-                                ))
-                                .weak(),
-                            )
-                            .selectable(false),
+                            rect,
+                            egui::Label::new(egui::RichText::new(text).weak()).selectable(false),
                         );
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(200));

@@ -409,8 +409,9 @@ pub struct App {
     // 换画日志去重：上次选画 (key, 是否 full)。同 key 下档位翻转才打一条
     // 换画日志；切图（新 key）静默重置，避免逐帧刷屏
     img_pick_full: Option<(ImgKey, bool)>,
-    // 非 solid 图片切换防闪：下一张解码期间原样重画上一张（快照见 HoldImg），
-    // 超过 2s 仍未就绪才退回占位提示（避免无限解压时用户毫无感知）
+    // 非 solid 图片 / raw 软解切换防闪：下一张解码期间原样重画上一张（快照见
+    // HoldImg），超过 ui.decode_hold_secs 仍未就绪才退回"正在解码"覆盖层
+    //（避免无限解压时用户毫无感知）
     hold_img: Option<HoldImg>,
     // Alt+左键像素探针（单图/对比共用，见 panels::PixelProbe）：单图与
     // 对比栏各自绘制十字标记+悬浮信息；切图（key 变化）/进入对比/退出

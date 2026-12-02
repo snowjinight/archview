@@ -821,6 +821,10 @@ pub struct UiConfig {
     /// 超过该时长仍未解完才隐藏视频窗口并显示进度覆盖层——快速解压
     /// （缓存命中/小文件）全程不打扰播放，避免窗口闪烁
     pub extract_overlay_delay_ms: u64,
+    /// 切换条目后上一帧画面（防闪快照）的保留秒数：下一帧/下一张未就绪期间
+    /// 持续原样显示上一帧（raw 软解翻页不打断画面）；超过该时长仍未就绪
+    /// （疑似无限解压/卡死）才退回"正在解码"覆盖层提示
+    pub decode_hold_secs: u64,
     /// UI 重绘频率三档（fps）——悬停移动（指针滑过 UI、未按下）上限。
     /// egui-winit 对鼠标移动无条件 request_repaint，事件率（125~1000Hz）
     /// 直接驱动重绘频率，而立即模式 UI 每帧全量重建+present，低端机上悬停
@@ -844,6 +848,7 @@ impl Default for UiConfig {
             sort_files: false,
             search_debounce_ms: 200,
             extract_overlay_delay_ms: 500,
+            decode_hold_secs: 2,
             redraw_hover_fps: 30,
             redraw_drag_fps: 60,
             redraw_other_fps: 60,
@@ -1429,6 +1434,10 @@ search_debounce_ms = 200
 # 解压进度覆盖层显示前的宽限期（毫秒）：播放中切换到需解压的条目，
 # 超过该时长仍未解完才隐藏视频窗口显示进度；快速解压全程不打扰播放
 extract_overlay_delay_ms = 500
+
+# 切换条目后上一帧画面的保留秒数：下一帧未就绪期间持续显示上一帧
+# （raw 软解翻页画面不闪不叠字），超过该时长才显示"正在解码"覆盖层
+decode_hold_secs = 2
 
 # ============ UI 重绘频率 ============
 # egui 立即模式 UI 每帧全量重建，鼠标移动/线程唤醒会按事件率驱动重绘。
