@@ -63,7 +63,7 @@ reg add "HKCU\Software\Classes\Archview.Image\DefaultIcon" /ve /d "\"%EXE_PATH%\
 reg add "HKCU\Software\Classes\Archview.Image\shell\open\command" /ve /d "\"%EXE_PATH%\" \"%%1\"" /f >nul
 
 rem Archives: zip / 7z / rar (VFS supported set)
-for %%e in (zip 7z rar) do call :assocext ".%%e" "Archview.Archive"
+for %%e in (zip 7z rar cbz cbr) do call :assocext ".%%e" "Archview.Archive"
 rem Disc images: iso (ISO9660 / Joliet / UDF 2.50, Blu-ray BDMV inside)
 for %%e in (iso) do call :assocext ".%%e" "Archview.Iso"
 rem Videos: standard containers + raw dump presets ([[raw.demux]] defaults:
@@ -89,7 +89,7 @@ echo   Archview tidy    -^> "%EXE_PATH%" tidy
 echo   Archview encode  -^> "%EXE_PATH%" encode
 echo.
 echo Registered in "Open with" (right-click a file - Open with):
-echo   Archview Archive : zip 7z rar
+echo   Archview Archive : zip 7z rar cbz cbr
 echo   Archview Iso     : iso (ISO9660 / UDF disc image, Blu-ray BDMV)
 echo   Archview Video   : mp4 mkv avi mov flv ts webm wmv m4v + raw dump (nv12 yuv400 raw)
 echo   Archview Image   : jpg jpeg png gif webp bmp tif tiff + camera RAW (arw nef nrw srf sr2 arq)
