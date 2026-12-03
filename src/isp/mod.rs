@@ -236,10 +236,14 @@ impl IspConfig {
     }
 
     /// 缓存键哈希（§23.9）：全部影响像素的字段参与，f32 用 to_bits。
-    /// 任一参数变更 → 哈希变（config 热重载后旧纹理按哈希陈旧）
+    /// 任一参数变更 → 哈希变（config 热重载后旧纹理按哈希陈旧）。
+    /// `raw_pipe` 本身是路由开关，但它决定软解 pipe 的 tier（决议 #37：
+    /// false = Tier::Hist 最小通路）→ 像素产物随其变化，必须入哈希——
+    /// 否则热重载切换后对比模式帧表按旧哈希命中，残留全量 pipe 产物
     pub fn hash_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.raw_pipe.hash(&mut h);
         self.sharpen.hash_key().hash(&mut h);
         self.denoise.bypass.hash(&mut h);
         self.denoise.algo_str.hash(&mut h);
@@ -288,8 +292,9 @@ pub enum Tier {
     Full,
     /// raw 软解 / encode：不放大，无 antiring
     Raw,
-    /// mpv 播放路径直方图旁路（决议 #36）：mpv 画面是原始数据直出、未经
-    /// ISP 增强，直方图必须与所见同源——仅格式转换结构站 + contrast，
+    /// mpv 播放路径直方图旁路（决议 #36）+ raw_pipe=0 时对比模式软解
+    /// （决议 #37）共用的**最小通路**：mpv 画面是原始数据直出、未经 ISP
+    /// 增强，直方图/对比栏必须与所见同源——仅格式转换结构站 + contrast，
     /// 增强站（denoise/sharpen/ccm/gamma）与 resize/antiring 全部 bypass
     Hist,
 }

@@ -436,4 +436,27 @@ bgain=2.044` 也不对劲——真实 cmodel 数据是 R=788 B=672，R 位更亮
 **验证**：快翻 raw（hold 超时→覆盖层单行、无叠字；hold 内→旧图持续）；普通
 图片首图解码期同覆盖层；`cargo test --bins` 337 通过。
 
+### 20.19 raw_pipe=0 时对比模式软解走最小通路（2026-12-03，决议 #37）
+
+**背景**：`[isp] raw_pipe = 0` 时单图态 RAW 走 mpv rawvideo 原始数据直出
+（未经 ISP 增强），但对比模式的 raw 栏入口只看预设命中（不查 `raw_pipe`），
+软解仍跑 `Tier::Raw` 全量 pipe（Bayer 四站 + `[isp.*]` 增强站）——同一条目
+单图与对比两模态画面体验不一致。
+
+**修复**（单点，[`decode_checkpoint`]）：
+
+1. `decode_checkpoint` 按 `isp.raw_pipe` 路由 tier：true → `Tier::Raw`
+   （原行为，单图态软解链路仅 raw_pipe=true 可达，不受影响）；false →
+   `Tier::Hist` 最小通路（仅结构站 + contrast，demosaic 强制 bilinear，
+   与 `hist_frame` 同款）。单图态与对比视图共用本函数，改动一处两链生效；
+2. `IspConfig::hash_key()` 加 `raw_pipe`：它虽是路由开关，但决定软解 pipe
+   的 tier → 像素产物随其变化。不入哈希则热重载 raw_pipe 切换后，对比帧表
+   /checkpoint 按旧哈希命中，残留全量 pipe 产物。
+
+`IspConfig::OFF`（raw_pipe=false）随之自然落入 Hist 档——与"全关档"语义
+吻合，既有测试断言不受影响（OFF 下 hist 与 raw 的站序等价）。
+
+**验证**：`cargo check` 通过；`cargo test` 339 passed（沙箱外；沙箱内
+dir_vfs 两个临时目录清理测试因环境误报失败，与本次改动无关）。
+
 

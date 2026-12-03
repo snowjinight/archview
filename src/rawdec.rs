@@ -1356,11 +1356,19 @@ pub(crate) fn read_frame_bytes(
 }
 
 /// 解码段（纯 CPU，源字节已在内存）：帧字节 → isp 入口像素 →
-/// `build_pipe(entry, Rgb8, cfg, Tier::Raw).run`（Bayer 域四站 + `[isp.*]`
-/// 增强站 + per-file contrast LUT）+ 直方图统计（显示帧与直方图同源）。
+/// `build_pipe(entry, Rgb8, cfg, tier).run`（tier 按 `raw_pipe` 路由，见下）
+/// + 直方图统计（显示帧与直方图同源）。
 /// raw 帧软解与直方图两个消费者共用同一 pipe 同一份参数（决议 #14）。
 /// 不做 bit_shift 位移——`bits = 16 − bit_shift` 元数据交 isp 站（§23.4）。
 /// 全部算法参数来自 `isp: &IspConfig`（`[isp.*]` 全局节）。
+///
+/// **tier 路由（决议 #37）**：`raw_pipe = true` → `Tier::Raw` 全量 pipe
+/// （Bayer 域四站 + `[isp.*]` 增强站）；`raw_pipe = false` → `Tier::Hist`
+/// 最小通路（仅结构站 + contrast，demosaic 强制 bilinear）——单图态此刻
+/// 走 mpv rawvideo 原始数据直出，对比模式若仍跑全量增强，两种模态画面
+/// 体验不一致；最小通路与 mpv 直出同源（同一判定复用 [`hist_frame`] 的
+/// 语义）。单图态软解链路本就要求 raw_pipe = true 才路由（§23.7），故
+/// 该切换只影响对比视图
 /// pub(crate)：单栏 raw 软解（ImageService::Raw 变体）共用本段
 /// pipe 出口 Rgb8 checkpoint（决议 #35 上下车模型，§23.5.4）：上游 ISP 全量
 /// 段跑完后的出口像素。纯函数前提保证跨 contrast 复用——相同 checkpoint +
@@ -1372,8 +1380,10 @@ pub(crate) struct RawCheckpoint {
 }
 
 /// 上游全量段（下车点 = pipe 出口）：帧字节 → isp 入口像素 →
-/// `build_pipe(entry, Rgb8, cfg, Tier::Raw).run`（Bayer 域四站 + `[isp.*]`
-/// 增强站；contrast LUT **不注入** → contrast 站 run 期 skip）→ 出口 Rgb8
+/// `build_pipe(entry, Rgb8, cfg, tier).run`——tier 按 `raw_pipe` 路由
+/// （决议 #37，见 [`decode_checkpoint`] 文档）：true = `Tier::Raw` 全量
+/// （Bayer 域四站 + `[isp.*]` 增强站），false = `Tier::Hist` 最小通路。
+/// contrast LUT **不注入** → contrast 站 run 期 skip → 出口 Rgb8
 /// checkpoint。对比度无关——W/S 调参免重跑上游重负载站（读源/Bayer 解码/
 /// demosaic/降噪/锐化）。
 /// pub(crate)：单图软解（ImageService::Raw）与对比视图共用本段
@@ -1383,10 +1393,21 @@ pub(crate) fn decode_checkpoint(
     isp: &crate::isp::IspConfig,
 ) -> Result<RawCheckpoint, String> {
     use crate::isp::{build_pipe, Frame, PixelFormat, Tier};
+    use std::borrow::Cow;
+    // tier 路由（决议 #37）：raw_pipe=0 时单图态走 mpv 直出，对比模式跟随
+    // 走最小通路（Tier::Hist），两种模态画面体验一致；demosaic 强制线性
+    // 内核与 [`hist_frame`] 同款（最小通路下 gradient 重计算是纯浪费）
+    let (tier, isp): (Tier, Cow<crate::isp::IspConfig>) = if isp.raw_pipe {
+        (Tier::Raw, Cow::Borrowed(isp))
+    } else {
+        let mut minimal = isp.clone();
+        minimal.demosaic.algo_str = "bilinear".into();
+        (Tier::Hist, Cow::Owned(minimal))
+    };
     let (px, entry) = pixel_data_from_frame(info, data)?;
-    let pipe = build_pipe(entry, PixelFormat::Rgb8, isp, Tier::Raw)?;
+    let pipe = build_pipe(entry, PixelFormat::Rgb8, &isp, tier)?;
     let mut frame = Frame::new(px);
-    pipe.run(&mut frame, isp)?;
+    pipe.run(&mut frame, &isp)?;
     let rgb = frame.take_px().into_rgb8()?;
     Ok(RawCheckpoint { rgb })
 }

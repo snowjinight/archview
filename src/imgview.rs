@@ -959,8 +959,10 @@ impl ImageService {
     }
 
     /// raw 帧纯 CPU 解码 worker（RawBuffer 投回后 spawn，设计 §19 D3）：
-    /// 上游全量段 decode_checkpoint（isp pipe Tier::Raw，出口 checkpoint）+
-    /// 末端重放 replay_contrast（LUT + 直方图）；checkpoint 随产物回传落帧表
+    /// 上游全量段 decode_checkpoint（tier 随 raw_pipe 路由：true=Tier::Raw
+    /// 全量 / false=Tier::Hist 最小通路，决议 #37；单图态软解链路仅
+    /// raw_pipe=true 可达，恒走全量）+ 末端重放 replay_contrast（LUT +
+    /// 直方图）；checkpoint 随产物回传落帧表
     fn spawn_raw_worker(
         &mut self,
         key: ImgKey,

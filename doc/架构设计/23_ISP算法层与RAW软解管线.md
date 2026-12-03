@@ -336,7 +336,10 @@ flowchart LR
 **两个消费者共用本节 pipe 与同一份参数**（用户决议 2026-12-01）：分栏对比视图
 软解（`convert_frame` 路径）与单栏软解（`ImageSource::Raw`，23.8）只是请求
 入口不同，算法层完全同一条 pipe、同一份 `IspConfig`——
-否则同一帧在两个视图里观感不同。
+否则同一帧在两个视图里观感不同。**tier 按路由分流**（决议 #37，2026-12-02）：
+`raw_pipe = true` 两路同走 `Tier::Raw` 全量 pipe；`raw_pipe = false` 时单栏
+软解不可达（路由判据不命中）、对比软解降级 `Tier::Hist` 最小通路（见 23.7），
+与 mpv 单图直出观感一致。
 
 ```mermaid
 flowchart LR
@@ -744,8 +747,16 @@ RAW 类别自动启用（bayer 必过 demosaic，Yuv420/400 必过上采样）�
   重算一次（与现有"预设命中"同级别），不是逐帧抖动；
 - **回退跟随实际渲染域**：软解失败回退 mpv 的瞬间模态切回视频态——与现有
   mpv 兜底图"渲染域跟随实际后端"模式一致；
-- **对比模式不受影响**：raw 预设命中本就参与对比（标准视频不参与），与路由
-  结果无关。
+- **对比模式入口不受影响，软解档位跟随路由**（决议 #37，2026-12-02）：raw
+  预设命中本就参与对比（标准视频不参与），入口资格与路由结果无关；但
+  `raw_pipe = false` 时单图态走 mpv 原始数据直出（未经 ISP 增强），对比
+  模式若仍跑全量 pipe，同一条目两种模态画面体验不一致——此时对比软解
+  降级为 **Tier::Hist 最小通路**（仅格式转换结构站 + contrast，demosaic
+  强制 bilinear），与 mpv 直出同源（复用决议 #36 的 `Tier::Hist` 语义）；
+  `raw_pipe = true` 时对比软解维持 `Tier::Raw` 全量 pipe。`raw_pipe` 因此
+  入 `IspConfig::hash_key`（23.9）——热重载切换后帧表/checkpoint 按哈希
+  陈旧重解。单图态软解链路本就要求 `raw_pipe = true` 才路由（本节判据），
+  故该切换只影响对比视图。
 
 **探针不受影响**：Alt+点击读存储原值（`probe_raw_pixel`）与是否软解无关，
 继续直读源文件。
@@ -863,7 +874,8 @@ sequenceDiagram
 所有影响像素的参数都必须进缓存键，否则调参后看到的是旧纹理：
 
 ```rust
-// 参与：IspConfig.hash_key()（全字段：锐化 / 降噪 / CCM + Bayer 域 blc / awb / wbc / demosaic，f32 to_bits）
+// 参与：IspConfig.hash_key()（raw_pipe + 全字段：锐化 / 降噪 / CCM + Bayer 域 blc / awb / wbc / demosaic，f32 to_bits；
+//      raw_pipe 是路由开关但决定软解 pipe 的 tier（决议 #37），像素产物随其变化，必须入哈希）
 //      + contrast + frame_idx；CFA 排列（auto 探测结果）随序列缓存，不进哈希：
 fn raw_hash(&self, _info: &RawFrameInfo) -> u64 { self.isp.hash_key() }   // ImageService 方法
 // RawFrameTex / RawPend 各持 isp_hash: u64；帧陈旧判定三要素 = 帧号 + contrast + isp_hash
@@ -1092,11 +1104,13 @@ auto_bayer / bit_shift 流层）本就分散在 `play()` 内，重路由零重�
 | 33 | BLC 自动估计是否可用（2026-12-02 追加） | **`[isp.blc] auto_blc` 显式开关，开 = 估计覆盖手动，关 = 手动**：与 #29 "只信手动"不矛盾——#29 否决的是**默认**自动施加；用户看过 INFO 推荐值、判断本场景可信后可开 `auto_blc`，按 CFA 四相位各扣各自 1% 分位估计（per-CFA）。形态与 #30 AWB 接管 WBC 同构（二选一不相乘）。平坦场扣黑风险由文档明示，不加护栏（#29 已证护栏无效）（23.6.3） |
 | 34 | RGB 域亮度调节形态（2026-12-02 追加） | **新增 `rgb::gamma` 站，`[isp.gamma] gamma` 全局 config，位置 CCM 后 / resize 前**：幂律 `out = 255·(in/255)^(1/γ)`，与 contrast（W/S per-file、线性斜率、不动中间调）分工明确——gamma 搬中间调、不动色彩平衡。**`γ = 1` 即不登记是 #28 "全部用 bypass" 的唯一例外**：单标量值即恒等映射，无"配了 1.0 却想生效"的语义空间；`bypass` 键仍保留同构（23.6.4） |
 | 35 | W/S 调 raw 对比度是否整帧重解（2026-12-02 讨论） | **末端 checkpoint 重放，不整帧重解**（用户提出 pipe 上下车模型，23.5.4）：pipe 出口 Rgb8 缓存为 checkpoint，W/S 仅末端 LUT + 直方图重放（数百 ms → 几十 ms）；`rgb::contrast` 站从恒 bypass 死接线改为**常驻登记**（仅无 LUT 时 run 期 skip）——修正此前 W/S LUT 注入 `Frame` 后因站未登记实际不执行的静默失效；标准图片路径不迁移（已是模型实例），二者语义同构实现分离 |
+| 36 | mpv 路径直方图是否与帧链路同 pipe（2026-12-02 讨论） | **独立 `Tier::Hist` 专用 pipe**：mpv 画面是原始数据直出未经 ISP 增强，全量 pipe 产物直方图与所见不同源；hist 档仅结构站 + contrast，增强站 / resize / antiring 全 bypass，恢复独立 HistService（23.5.2 / 23.11） |
+| 37 | `raw_pipe = 0` 时对比模式软解档位（2026-12-03 讨论） | **降级 `Tier::Hist` 最小通路**（用户提出）：raw_pipe=0 时单图态走 mpv 原始数据直出，对比模式若仍跑全量 pipe（Tier::Raw + `[isp.*]` 增强），同一条目两种模态画面体验不一致——此时对比软解仅结构站 + contrast、demosaic 强制 bilinear（复用 #36 的 hist 语义），与 mpv 直出同源；`raw_pipe` 入 `hash_key`，热重载切换后帧表 / checkpoint 按哈希陈旧重解。单图态软解链路要求 raw_pipe=true 才路由，切换只影响对比视图（23.5.2 / 23.7 / 23.9） |
 
 ### 待决策
 
-无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#35
-（#35 上下车模型 checkpoint / resume，代码随决议落地）。
+无——2026-12-01 讨论全部定案，文档定稿；2026-12-02 追加决议 #29~#36，
+2026-12-03 追加 #37（raw_pipe=0 对比软解最小通路）。
 实施按 23.11 四阶段推进，阶段 0~2 与阶段 3 ①④⑤⑥ 已全部落地，
 `[isp.blc] auto_blc`（#33）与 `rgb::gamma`（#34）已落地，剩余仅
 阶段 3 ③ encode 接入按需启动。
