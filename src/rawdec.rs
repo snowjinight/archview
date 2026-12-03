@@ -579,7 +579,8 @@ pub(crate) struct RawFrameService {
     /// 已解析的 bayer_auto16le 排列（key → 落定 pixfmt）：解析 = 整帧读 +
     /// 全图统计（24MP 16bit 一帧 48MB），排列只依赖数据内容整包不变——
     /// 不缓存则每次探针点击 / 每帧解码都重跑一遍（多栏对比一次点击 ×N 份）。
-    /// 探针与帧解码两条链共用；retain 随窗口清理
+    /// 探针与帧解码两条链共用；retain 随窗口清理。守卫式应用：预设为
+    /// auto 才生效，预设改显式格式时忽略（改回 auto 复用）
     resolved: HashMap<ImgKey, String>,
     /// 全局 ISP 参数（config `[isp]`，热重载经 [`Self::set_isp`] 同步）：
     /// raw 软解与 imgview 共用同一份（决议 #14），worker 按 clone 跑 pipe
@@ -674,11 +675,15 @@ impl RawFrameService {
         );
         let work_source = source.clone();
         let mut work_info = info.clone();
-        // 排列缓存命中：pixfmt 落定 + auto_bayer 清位，worker 直接按已解
-        // 析格式解码（resolve_info_bayer 见 auto_bayer=false 即直通）
-        if let Some(name) = self.resolved.get(&key) {
-            work_info.pixfmt = name.clone();
-            work_info.auto_bayer = false;
+        // 排列缓存命中且预设仍为 bayer_auto16le：pixfmt 落定 + auto_bayer
+        // 清位，worker 直接按已解析格式解码（resolve_info_bayer 见
+        // auto_bayer=false 即直通）；预设改显式格式则忽略缓存（守卫式，
+        // 改回 auto 复用——排列只依赖数据内容）
+        if work_info.auto_bayer {
+            if let Some(name) = self.resolved.get(&key) {
+                work_info.pixfmt = name.clone();
+                work_info.auto_bayer = false;
+            }
         }
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -809,10 +814,13 @@ impl RawFrameService {
         );
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let mut info = info.clone();
-        // 排列缓存命中：pixfmt 落定 + auto_bayer 清位（同 request 帧解码链）
-        if let Some(name) = self.resolved.get(&key) {
-            info.pixfmt = name.clone();
-            info.auto_bayer = false;
+        // 排列缓存命中且预设仍为 bayer_auto16le：pixfmt 落定 + auto_bayer
+        // 清位（同 request 帧解码链，守卫式语义一致）
+        if info.auto_bayer {
+            if let Some(name) = self.resolved.get(&key) {
+                info.pixfmt = name.clone();
+                info.auto_bayer = false;
+            }
         }
         let source = source.clone();
         std::thread::Builder::new()

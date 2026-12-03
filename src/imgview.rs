@@ -168,7 +168,8 @@ struct RawSeqState {
     /// 帧游标（←/→ 步进，钳 0..frame_count-1）
     cursor: usize,
     /// bayer_auto16le 排列解析结果（key → 落定 pixfmt）：探测 = 整帧读 +
-    /// 全图统计，整包不变；探针与帧解码共用
+    /// 全图统计，整包不变；探针与帧解码共用。守卫式应用：预设为 auto 才
+    /// 生效，预设改显式格式时忽略（排列只依赖数据内容，改回 auto 复用）
     resolved: Option<String>,
     /// 已就绪帧（按帧号）
     frames: HashMap<usize, RawFrameTex>,
@@ -734,7 +735,11 @@ impl ImageService {
         let hash = self.raw_hash(&seq.info);
         let contrast = self.contrast_map.borrow().get(&key).copied().unwrap_or(0);
         // 首见：插入序列（游标 0）；再见：帧参数/读源可能因配置重载变化
-        //（预设改 pixfmt/宽高），刷新但保留游标（钳到新帧数）
+        //（预设改 pixfmt/宽高），刷新但保留游标（钳到新帧数）。解码参数
+        // 变化时旧帧产物整表失效重解（重开媒体源 ImgKey 不变，帧表会跨
+        // 会话存活）；排列解析缓存 resolved 不清——排列只依赖数据内容，
+        // 预设改回 auto 时复用
+        let mut preset_changed = false;
         match self.raw_seqs.get_mut(&key) {
             None => {
                 self.raw_seqs.insert(
@@ -749,10 +754,18 @@ impl ImageService {
                 );
             }
             Some(s) => {
+                preset_changed = s.info.pixfmt != seq.info.pixfmt
+                    || s.info.auto_bayer != seq.info.auto_bayer
+                    || s.info.w != seq.info.w
+                    || s.info.h != seq.info.h
+                    || s.info.bit_shift != seq.info.bit_shift;
                 s.info = seq.info.clone();
                 s.source = seq.source.clone();
                 s.cursor = s.cursor.min(seq.info.frame_count.saturating_sub(1));
             }
+        }
+        if preset_changed {
+            self.invalidate_raw(key);
         }
         let max = seq.info.frame_count.saturating_sub(1);
         let cur = self.raw_seqs[&key].cursor;
@@ -852,11 +865,15 @@ impl ImageService {
                 return;
             }
         }
-        // 读段参数快照：排列缓存命中则 pixfmt 落定（worker 免重探测）
+        // 读段参数快照：预设仍为 bayer_auto16le 且排列缓存命中时 pixfmt
+        // 落定（worker 免重探测）；预设改显式格式则忽略缓存（守卫式，
+        // 改回 auto 复用——排列只依赖数据内容）
         let mut info = s.info.clone();
-        if let Some(r) = &s.resolved {
-            info.pixfmt = r.clone();
-            info.auto_bayer = false;
+        if s.info.auto_bayer {
+            if let Some(r) = &s.resolved {
+                info.pixfmt = r.clone();
+                info.auto_bayer = false;
+            }
         }
         let source = s.source.clone();
         self.raw_gen += 1;
