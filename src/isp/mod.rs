@@ -591,9 +591,18 @@ pub fn build_pipe(
     match entry {
         PixelFormat::Rgb8 | PixelFormat::Yuv444 => {}
         PixelFormat::Bayer16 => {
-            gate(&mut stages, &mut bypassed, Box::new(BlackLevel), cfg, tier);
-            gate(&mut stages, &mut bypassed, Box::new(Awb), cfg, tier);
-            gate(&mut stages, &mut bypassed, Box::new(Wbc), cfg, tier);
+            // hist 档（决议 #36/#37）最小通路与 mpv 直出同源：BLC/AWB/WBC
+            // 是像素校正算法（mpv rawvideo 直出画面未经这些处理），build 期
+            // 强制 bypass——只留 demosaic 转域结构站（Bayer16 → Rgb8 必需）
+            if hist_mode {
+                bypassed.push(BlackLevel.name());
+                bypassed.push(Awb.name());
+                bypassed.push(Wbc.name());
+            } else {
+                gate(&mut stages, &mut bypassed, Box::new(BlackLevel), cfg, tier);
+                gate(&mut stages, &mut bypassed, Box::new(Awb), cfg, tier);
+                gate(&mut stages, &mut bypassed, Box::new(Wbc), cfg, tier);
+            }
             gate(&mut stages, &mut bypassed, Box::new(Demosaic), cfg, tier);
             if cfg.demosaic.bypass {
                 return Err("[isp.demosaic] bypass = true：Bayer16 入口没有去马赛克站无法转到 Rgb8，该站不能 bypass（对照效果请切 algo = \"bilinear\"）".into());
@@ -805,6 +814,18 @@ mod tests {
             build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &on(), Tier::Full).unwrap().names(),
             ["bayer::black_level", "bayer::wbc", "bayer::demosaic", "csc::rgb8→yuv444", "yuv444::denoise[guided]", "yuv444::sharpen", "csc::yuv444→rgb8", "rgb::resize", "rgb::antiring", "rgb::contrast"]
         );
+        // hist 档（决议 #36/#37）：最小通路与 mpv 直出同源——Bayer 域只留
+        // demosaic 转域结构站，BLC/AWB/WBC 像素校正强制 bypass（即使
+        // auto_blc / AWB 开着也不登记，raw_pipe=0 对比软解共用本档）
+        let mut 校正全开 = on();
+        校正全开.awb.bypass = false;
+        校正全开.blc.auto_blc = true;
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &校正全开, Tier::Hist).unwrap();
+        assert_eq!(p.names(), ["bayer::demosaic", "rgb::contrast"]);
+        assert_eq!(p.bypassed(), ["bayer::black_level", "bayer::awb", "bayer::wbc", "rgb::ccm", "rgb::gamma", "rgb::resize", "rgb::antiring"]);
+        // 对照：Raw 档同配置 BLC/AWB/WBC 正常登记
+        let p = build_pipe(PixelFormat::Bayer16, PixelFormat::Rgb8, &校正全开, Tier::Raw).unwrap();
+        assert_eq!(p.names()[..4], ["bayer::black_level", "bayer::awb", "bayer::wbc", "bayer::demosaic"]);
     }
 
     fn step_rgb(w: u32, h: u32, split: u32, lo: u8, hi: u8) -> plane::Rgb8 {

@@ -1,4 +1,4 @@
-﻿> [返回目录](README.md)
+> [返回目录](README.md)
 
 ## 20. ISP 算法层与 RAW 软解专项（2026-12-01 ~ 12-02：pipe 骨架 → 路由切换 → Bayer 域四站 → config 归属修正）
 
@@ -458,5 +458,35 @@ bgain=2.044` 也不对劲——真实 cmodel 数据是 R=788 B=672，R 位更亮
 
 **验证**：`cargo check` 通过；`cargo test` 339 passed（沙箱外；沙箱内
 dir_vfs 两个临时目录清理测试因环境误报失败，与本次改动无关）。
+
+### 20.20 20.19 修复不彻底：Hist 档 Bayer 域 BLC/AWB/WBC 仍在跑（2026-12-04）
+
+**现象**：raw_pipe=0 实测对比模式日志仍见 `bayer::black_level → bayer::awb
+→ bayer::wbc → bayer::demosaic` 四站全部登记执行（`BLC 自动 per-CFA`、
+`AWB rgain=…`、WBC 施加增益）——用户报"对比模式还是走了 BLC AWB 一堆算法"。
+
+**根因**：20.19 把 tier 路由到了 `Tier::Hist`，但 `build_pipe` 的 Bayer16
+入口分支对 BLC/AWB/WBC 的登记只调 `gate()` → 各站 `bypass()` 只看自己的
+config 开关（`_tier` 被忽略）。Hist 档当时的强制 bypass 只覆盖了 RGB 域
+（denoise/sharpen 用 `enhance_tier=Base` 借道、ccm/gamma/resize/antiring
+显式短路）——**Bayer 域四站里只拦了 demosaic 之外的没有拦**，即三站漏网。
+路由改动换汤不换药，像素校正照跑。
+
+**修复**（单点，`build_pipe` Bayer16 分支）：`hist_mode` 时 BLC/AWB/WBC
+build 期强制 bypass（站名进 `bypassed` 供日志），只留 demosaic 转域结构站
+（Bayer16→Rgb8 必需）。语义依据：mpv rawvideo 直出画面未经这些像素校正，
+Hist 档"与 mpv 直出同源"就要求它们不登记——与 ccm/gamma 的 hist 强制
+短路同构。与 demosaic 的"结构站不能 bypass"正交。
+
+**测试**：
+- isp 快照测试补 Hist 档 Bayer 入口断言（auto_blc + AWB 全开配置下
+  `names() == [bayer::demosaic, rgb::contrast]`，bypassed 含三站；对照
+  Raw 档同配置四站照常登记）；
+- rawdec 新增 `decode_checkpoint_raw_pipe0_最小通路不受校正增强开关影响`：
+  raw_pipe=0 时开关 on/off 产物逐位一致、raw_pipe=1 对照可区分。
+  （测试数据教训：bayer 16×16 用 u16 全域随机值会让 gradient 内核 Q48
+  权重×色差乘积 i64 溢出 panic——测试数据按真实 dump 12bit 量级构造）
+
+**验证**：`cargo test --bins` 340 passed。
 
 

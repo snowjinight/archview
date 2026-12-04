@@ -339,7 +339,10 @@ flowchart LR
 否则同一帧在两个视图里观感不同。**tier 按路由分流**（决议 #37，2026-12-02）：
 `raw_pipe = true` 两路同走 `Tier::Raw` 全量 pipe；`raw_pipe = false` 时单栏
 软解不可达（路由判据不命中）、对比软解降级 `Tier::Hist` 最小通路（见 23.7），
-与 mpv 单图直出观感一致。
+与 mpv 单图直出观感一致。Hist 档对 **Bayer 域同样生效**：BLC/AWB/WBC 是
+像素校正算法（mpv rawvideo 直出画面未经这些处理），build 期强制 bypass
+（站名进 `bypassed`）——Bayer16 入口最小通路 = `bayer::demosaic` 转域结构站
++ `rgb::contrast`，配置里 `auto_blc` / AWB 开着也不登记。
 
 ```mermaid
 flowchart LR
@@ -752,7 +755,8 @@ RAW 类别自动启用（bayer 必过 demosaic，Yuv420/400 必过上采样）�
   `raw_pipe = false` 时单图态走 mpv 原始数据直出（未经 ISP 增强），对比
   模式若仍跑全量 pipe，同一条目两种模态画面体验不一致——此时对比软解
   降级为 **Tier::Hist 最小通路**（仅格式转换结构站 + contrast，demosaic
-  强制 bilinear），与 mpv 直出同源（复用决议 #36 的 `Tier::Hist` 语义）；
+  强制 bilinear），与 mpv 直出同源（复用决议 #36 的 `Tier::Hist` 语义；
+  Bayer 域 BLC/AWB/WBC 像素校正站 build 期强制 bypass，见 23.3.3）；
   `raw_pipe = true` 时对比软解维持 `Tier::Raw` 全量 pipe。`raw_pipe` 因此
   入 `IspConfig::hash_key`（23.9）——热重载切换后帧表/checkpoint 按哈希
   陈旧重解。单图态软解链路本就要求 `raw_pipe = true` 才路由（本节判据），

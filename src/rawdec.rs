@@ -1717,6 +1717,42 @@ mod tests {
         let hy = hist_frame(&y, &ydata, 0, &cfg).unwrap();
         assert!(hy.ch[3].iter().any(|&v| v > 0), "yuv420 直方图应有亮度分布");
     }
+    /// 决议 #37：raw_pipe=0 时 decode_checkpoint 走 Tier::Hist 最小通路
+    /// （对比模式软解与 mpv 直出同源）——Bayer 域 BLC/AWB/WBC 像素校正与
+    /// RGB 域增强站全部 bypass，产物不受这些开关影响；raw_pipe=1 同配置
+    /// 走 Tier::Raw 全量 pipe，开关生效（对照可区分）
+    #[test]
+    fn decode_checkpoint_raw_pipe0_最小通路不受校正增强开关影响() {
+        let (w, h) = (16u32, 16u32);
+        let mut info = RawFrameInfo { w, h, pixfmt: "bayer_rggb16le".into(), ..Default::default() };
+        info.frame_bytes = u64::from(w) * u64::from(h) * 2;
+        // 12bit 值（真实 dump 量级）直接打包 LE——u16 全域随机值会让 gradient
+        // 内核 Q48 权重×色差乘积超 i64（内核定点域按 ≤16bit 位深设计，实测
+        // 数据位深以预设为准）
+        let data: Vec<u8> = (0..(w * h) as usize)
+            .flat_map(|i| (((i * 53 + (i / 2) * 29) % 4096) as u16).to_le_bytes())
+            .collect();
+        // 校正/增强全开（auto_blc 会真实扣像素、AWB 接管 WBC）
+        let mut cfg = crate::isp::IspConfig::default();
+        cfg.awb.bypass = false;
+        cfg.blc.auto_blc = true;
+        // raw_pipe=0：开关 on/off 产物逐位一致（算法站根本不登记）
+        let mut p0 = cfg.clone();
+        p0.raw_pipe = false;
+        let mut p0_off = p0.clone();
+        p0_off.awb.bypass = true;
+        p0_off.blc.auto_blc = false;
+        p0_off.denoise.bypass = true;
+        p0_off.sharpen.bypass = true;
+        let a = decode_checkpoint(&info, &data, &p0).unwrap().rgb;
+        let b = decode_checkpoint(&info, &data, &p0_off).unwrap().rgb;
+        assert_eq!(a.data, b.data, "raw_pipe=0 最小通路不应受校正/增强开关影响");
+        // raw_pipe=1：同配置产物不同（全量 pipe 校正/增强生效，对照）
+        let mut p1 = cfg.clone();
+        p1.raw_pipe = true;
+        let c = decode_checkpoint(&info, &data, &p1).unwrap().rgb;
+        assert_ne!(a.data, c.data, "raw_pipe=1 全量 pipe 应与最小通路可区分");
+    }
     /// 均值统计版探测对噪声/纹理稳健（旧逐像素差分版在这两类数据上会误判
     /// 不可靠）+ 门限无量纲（位深/对齐缩放不变）
     #[test]
